@@ -43,6 +43,19 @@ npm i -g @openai/codex
 codex --version
 ```
 
+如果 npm 报 `CERT_HAS_EXPIRED`，先检查 registry 和网络连通性：
+
+```powershell
+npm config get registry
+npm ping --registry https://registry.npmmirror.com
+```
+
+`https://registry.npm.taobao.org` 是已废弃的旧地址，Windows 一键安装器检测到它时会在本次安装中自动临时切换到 `https://registry.npmmirror.com`，不会修改 npm 配置。手工安装时可使用官方源或新的国内镜像：
+
+```powershell
+npm i -g --registry https://registry.npmmirror.com @openai/codex
+```
+
 > 若提示 `codex` 不是内部或外部命令，请先重开终端；仍不行再检查 npm 全局 bin 是否在 PATH。
 
 ---
@@ -51,14 +64,14 @@ codex --version
 
 在开始配置前，你需要从管理员处获取：
 
-- **CRS 服务器地址**: `http://服务器IP:端口`
-- **CRS API Key**: `cr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`
+- **CRS 2.0 base_url**: `https://your-crs-host:8443`
+- **OPENAI_API_KEY / CRS 2.0 token**: 管理员提供的 token
 
 示例：
 
 ```
-CRS 服务器: http://x.x.x.x:10086
-API Key: cr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+CRS 2.0 base_url: https://your-crs-host:8443
+OPENAI_API_KEY: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
 ---
@@ -94,48 +107,33 @@ notepad (Join-Path $codexHome 'config.toml')
 粘贴以下内容（把 `base_url` 改成你的服务器地址）：
 
 ```toml
-model_provider = "crs"
-model = "gpt-5.4"
+model_provider = "OpenAI"
+model = "gpt-5.5"
 review_model = "gpt-5.4"
 model_reasoning_effort = "xhigh"
-disable_response_storage = true
-network_access = "enabled"
-preferred_auth_method = "apikey"
 
 sandbox_mode = "danger-full-access"
 approval_policy = "never"
-# 正常模式：
+# 受限模式：用下面两项替换上面两项
 # sandbox_mode = "workspace-write"
 # approval_policy = "on-request"
 
-[model_providers.crs]
-name = "crs"
-base_url = "http://x.x.x.x:10086/openai"
-wire_api = "responses"
-requires_openai_auth = false
-env_key = "CRS_OAI_KEY"
-
-[features]
-# 实际已去除
-tui_app_server = false
-# 关闭MCP和 工具 / 列表 / 发现/建议
-apps = false
-
-[notice.model_migrations]
-"gpt-5.1-codex-max" = "gpt-5.4"
-"gpt-5.2" = "gpt-5.4"
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "https://your-crs-host:8443"
+requires_openai_auth = true
 ```
 
 **⚠️ 重要修改**：将 `base_url` 中的地址替换为管理员提供的服务器地址。
 
-示例（假设服务器是 x.x.x.x:10086）：
+示例（CRS 2.0）：
 
 ```toml
-base_url = "http://x.x.x.x:10086/openai"
+base_url = "https://your-crs-host:8443"
 ```
 
 **模型说明**：
-- 默认使用 `gpt-5.4`（如管理员提供其他模型名，也可以直接替换 `model = "..."`）
+- 默认使用 `gpt-5.5`（如管理员提供其他模型名，也可以直接替换 `model = "..."`）
 
 **推理深度**：
 - `low`: 快速响应
@@ -160,69 +158,42 @@ notepad (Join-Path $codexHome 'auth.json')
 
 ```json
 {
-  "OPENAI_API_KEY": null
+  "OPENAI_API_KEY": "sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 }
 ```
 
-**说明**：设置为 `null` 表示不使用 OpenAI 官方 API，而是通过 CRS 服务器中转。
+**说明**：这里填写的是当前 CRS 2.0 / OpenAI-compatible 入口使用的 token。
 
 ---
 
-### 步骤 4: 设置环境变量
+### 步骤 4: 可选设置 CODEX_HOME
 
-#### 方法 1: 永久设置（推荐）
-
-写入 **用户环境变量**（需要重开终端生效）：
+如果安装脚本因为中文路径兼容问题启用了 ASCII 安全目录，你可能还需要保留 `CODEX_HOME`：
 
 ```powershell
-[Environment]::SetEnvironmentVariable(
-  "CRS_OAI_KEY",
-  "cr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-  "User"
-)
-```
-
-重开 PowerShell 后验证：
-
-```powershell
-echo $env:CRS_OAI_KEY
-```
-
-#### 方法 2: 临时设置
-
-只在当前终端会话有效：
-
-PowerShell:
-
-```powershell
-$env:CRS_OAI_KEY="cr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-```
-
-命令提示符（cmd）:
-
-```cmd
-set CRS_OAI_KEY=cr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[Environment]::SetEnvironmentVariable('CODEX_HOME', 'C:\Users\Public\Codex\.codex', 'User')
 ```
 
 ---
 
 ## ✅ 验证配置
 
-### 测试 1: 检查环境变量
+### 测试 1: 检查认证文件
 
 PowerShell:
 
 ```powershell
-echo $env:CRS_OAI_KEY
+$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+Get-Content (Join-Path $codexHome 'auth.json')
 ```
 
 命令提示符（cmd）:
 
 ```cmd
-echo %CRS_OAI_KEY%
+type "%USERPROFILE%\.codex\auth.json"
 ```
 
-应该输出完整的 API Key（以 `cr_` 开头）。
+应该能看到 `OPENAI_API_KEY` 已写入管理员提供的 CRS 2.0 token。
 
 ### 测试 2: 检查配置文件
 
@@ -267,9 +238,8 @@ codex "写一个 Python 函数计算斐波那契数列"
 ```
 □ Codex 配置目录已确认：优先使用 CODEX_HOME，未设置则使用 %USERPROFILE%\.codex
 □ config.toml 已创建并配置正确的 base_url
-□ auth.json 已创建并设置 OPENAI_API_KEY 为 null
-□ CRS_OAI_KEY 已写入用户环境变量或在当前会话临时设置
-□ 重开终端后 echo CRS_OAI_KEY 能显示正确的 API Key
+□ auth.json 已创建并写入 OPENAI_API_KEY
+□ 如使用 ASCII 安全目录，CODEX_HOME 已指向对应 .codex 目录
 □ codex "Hello" 测试成功
 ```
 
@@ -300,10 +270,53 @@ codex "解释这段代码的功能: [粘贴代码]"
 model_reasoning_effort = "medium"
 
 # 如果管理员提供了其他模型名，也可以直接切换 model，例如：
-# model = "gpt-5.4"
+# model = "gpt-5.5"
 ```
 
-修改后立即生效，无需重启（但建议重开一次终端以避免环境变量/Path 未刷新）。
+普通 CLI 新进程可能会重新读取配置；为了确保已经运行的 app-server 使用 `auth.json` 中的当前 `OPENAI_API_KEY`，应显式停止并启动 app-server daemon。
+
+### 手动重启 app-server
+
+PowerShell：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\restart-codex-app-server.ps1
+```
+
+跳过确认：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\restart-codex-app-server.ps1 -Force
+```
+
+脚本会执行 `codex app-server daemon stop`、`codex app-server daemon start` 和 `codex app-server daemon version`。本安装包的 Key 保存在 `auth.json` 的 `OPENAI_API_KEY` 字段中，无需设置 `CRS_OAI_KEY`。仅当自定义配置使用 `env_key` 时，才需要在运行脚本的环境中设置对应变量。
+
+命令提示符：
+
+```cmd
+restart-codex-app-server.cmd
+```
+
+验证：
+
+```powershell
+codex app-server daemon version
+```
+
+以下情况需要重启：
+
+- 更新 `auth.json` 或重新登录后，需要重启 app-server 才能确保它使用新认证。
+- 修改 `provider`、`base_url`、`env_key` 等配置后，需要重启 app-server 才能确保新进程重新加载配置。
+- CLI 能请求成功但 app-server 子模块返回 401 时，先重启 daemon。
+- 重启会影响正在运行的 app-server 任务，应先确认没有重要任务执行。
+
+Windows 工具只管理 Windows Codex；WSL daemon 必须在 WSL 内单独执行：
+
+```powershell
+wsl.exe -- sh -lc 'codex app-server daemon stop'
+wsl.exe -- sh -lc 'codex app-server daemon start'
+wsl.exe -- sh -lc 'codex app-server daemon version'
+```
 
 ---
 
@@ -315,10 +328,11 @@ model_reasoning_effort = "medium"
 
 **排查步骤**：
 
-1. 检查 `config.toml` 中的 `base_url` 是否正确（是否带 `/openai`）。
-2. 测试服务器连通性（示例）：
+1. 检查 `config.toml` 中的 `base_url` 是否正确，CRS 2.0 通常形如 `https://your-crs-host:8443`。
+2. 测试 CRS 2.0 Responses 入口连通性（示例）：
    ```powershell
-   curl.exe http://服务器IP:端口/health
+   $baseUrl = 'https://your-crs-host:8443'
+   Invoke-WebRequest "$baseUrl/responses" -Method Post -Body '{}' -ContentType 'application/json'
    ```
 3. 联系管理员确认服务器状态。
 
@@ -330,12 +344,14 @@ model_reasoning_effort = "medium"
 
 **排查步骤**：
 
-1. 检查环境变量是否设置：
+1. 检查 `auth.json` 是否写入 token：
    ```powershell
-   echo $env:CRS_OAI_KEY
+   $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+   Get-Content (Join-Path $codexHome 'auth.json')
    ```
-2. 若你刚写入用户环境变量，请确认 **重开终端** 后再试。
-3. 仍失败请联系管理员更换 Key。
+2. 确认 `config.toml` 使用 OpenAI-compatible 配置。
+3. 确认 `auth.json` 中的 Sub2API 客户端 `OPENAI_API_KEY` 正确，执行 `restart-codex-app-server.ps1` 让 daemon 完整停止并重新启动后再试。
+4. 仍失败请联系管理员更换 Key。
 
 ---
 
@@ -390,11 +406,8 @@ echo "问题" | codex
 ```
 %USERPROFILE%\.codex\
 ├── config.toml       # 主配置（服务器地址、模型）
-├── auth.json         # 认证配置（设为 null）
+├── auth.json         # 认证配置（OPENAI_API_KEY）
 └── ...               # 其他自动生成的文件
-
-用户环境变量:
-  CRS_OAI_KEY          # CRS API Key
 ```
 
 ---
@@ -417,15 +430,15 @@ echo "问题" | codex
 
 ### 1. Codex 配置目录里的 `config.toml`
 - 优先使用 `CODEX_HOME`，未设置时使用 `%USERPROFILE%\.codex`
-- 设置 `base_url` 为 CRS 服务器地址
-- 配置 `model` / `review_model` 和 `model_reasoning_effort`
-- 指定 `env_key = "CRS_OAI_KEY"`
+- 设置 `base_url` 为 CRS 2.0 OpenAI-compatible 入口地址
+- 配置 `model` 和 `model_reasoning_effort`
+- 使用 `model_provider = "OpenAI"` 和 `requires_openai_auth = true`
 
 ### 2. Codex 配置目录里的 `auth.json`
-- 设置 `"OPENAI_API_KEY": null`
+- 写入 `"OPENAI_API_KEY": "你的密钥"`
 
-### 3. 用户环境变量 `CRS_OAI_KEY`
-- 推荐使用 `[Environment]::SetEnvironmentVariable(..., "User")` 写入用户环境变量
+### 3. 可选 `CODEX_HOME`
+- 仅当配置目录不是默认 `%USERPROFILE%\.codex` 时设置
 - 写入用户环境变量后需要重开终端生效
 
 ---

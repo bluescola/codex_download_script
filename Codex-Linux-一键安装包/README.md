@@ -11,7 +11,9 @@ bash install-codex-cli-linux.sh
 ## 行为摘要
 
 - 开头打印 preflight 环境摘要，便于排查 Node/npm/Codex、nvm、路径和代理问题。
+- 启用 ASCII-safe 路径时，preflight 会明确打印触发变量（`HOME` 或 `TMPDIR`），不会把中文运行目录作为切换条件。
 - 通过 nvm 安装或启用 Node.js LTS，并把 Codex 安装到 nvm npm prefix。
+- 当使用非默认 `NVM_DIR`（包括 ASCII-safe 路径）时，向 `~/.bashrc` 和 `~/.zshrc` 写入受管的 nvm 初始化区块，并验证新的 Bash 进程能解析 `codex`。
 - 使用 nvm 前会清理当前进程和 `~/.npmrc` 中与 nvm 冲突的 `prefix/globalconfig`，并移除旧安装器写入的 npm cache 配置。
 - 不长期写入 `NPM_CONFIG_PREFIX`、`NPM_CONFIG_CACHE`。
 - 写入 CRS 配置和 `auth.json`；写入失败时保留本次备份，成功后清理本次备份。
@@ -28,6 +30,32 @@ bash install-codex-cli-linux.sh
 - `--remove-system-codex`：显式移除检测到的系统级 Codex。
 - `--skip-crs-config`：跳过 CRS 配置交互。
 - `--skip-no-proxy`：跳过 NO_PROXY/no_proxy 配置。
+
+## 手动重启 app-server
+
+更新认证或配置后，使用 Linux 原生脚本重新加载 app-server：
+
+```bash
+bash restart-codex-app-server-linux.sh
+```
+
+跳过确认：
+
+```bash
+bash restart-codex-app-server-linux.sh --force
+```
+
+本安装包将 Sub2API 客户端 Key 保存在 `CODEX_HOME/auth.json` 的 `OPENAI_API_KEY` 字段中，重启时无需再输入 Key。若自行在 `config.toml` 配置了 `env_key`，需要在运行脚本的环境中设置该字段指定的变量。
+
+脚本会停止旧 daemon，再启动新 daemon，并检查 daemon 版本。
+
+验证：
+
+```bash
+codex app-server daemon version
+```
+
+更新 `auth.json` 或重新登录、修改 `provider`/`base_url`/`env_key`，或 CLI 正常但 app-server 子模块返回 401 时，应重启 daemon。重启可能中断正在运行的 app-server 任务，请先确认没有重要任务执行。此脚本只管理当前 Linux 环境中的 Codex，不调用 Windows PowerShell 或 WSL。
 
 ## 维护入口
 

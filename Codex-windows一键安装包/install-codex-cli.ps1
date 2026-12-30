@@ -5,6 +5,7 @@
     [switch]$RemoveSystemCodex,
     [string]$UninstallSystemCodexPrefix,
     [string]$NpmCommandPath,
+    [string]$NpmRegistry,
     [switch]$DryRun,
     [switch]$VerboseLog,
     [switch]$TraceLog
@@ -12,6 +13,29 @@
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Test-BoundSwitch {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Collections.IDictionary]$BoundParameters,
+        [Parameter(Mandatory = $true)]
+        [string]$Name
+    )
+
+    return ($BoundParameters.ContainsKey($Name) -and [bool]$BoundParameters[$Name])
+}
+
+$script:ForceNodeReinstallRequested = Test-BoundSwitch -BoundParameters $PSBoundParameters -Name 'ForceNodeReinstall'
+$script:ForceCodexReinstallRequested = Test-BoundSwitch -BoundParameters $PSBoundParameters -Name 'ForceCodexReinstall'
+$script:SkipCrsConfigRequested = Test-BoundSwitch -BoundParameters $PSBoundParameters -Name 'SkipCrsConfig'
+$script:RemoveSystemCodexRequested = Test-BoundSwitch -BoundParameters $PSBoundParameters -Name 'RemoveSystemCodex'
+$script:DryRun = Test-BoundSwitch -BoundParameters $PSBoundParameters -Name 'DryRun'
+$script:VerboseLogRequested = Test-BoundSwitch -BoundParameters $PSBoundParameters -Name 'VerboseLog'
+$script:TraceLogRequested = Test-BoundSwitch -BoundParameters $PSBoundParameters -Name 'TraceLog'
+$script:UninstallSystemCodexPrefixRequested = if ($PSBoundParameters.ContainsKey('UninstallSystemCodexPrefix')) { $PSBoundParameters['UninstallSystemCodexPrefix'] } else { $null }
+$script:NpmCommandPathRequested = if ($PSBoundParameters.ContainsKey('NpmCommandPath')) { $PSBoundParameters['NpmCommandPath'] } else { $null }
+$script:NpmRegistryRequested = if ($PSBoundParameters.ContainsKey('NpmRegistry')) { $PSBoundParameters['NpmRegistry'] } else { $null }
+$script:NpmRegistryFallbackUsed = $false
 
 function Test-ContainsNonAscii([string]$Value) {
     if ([string]::IsNullOrWhiteSpace($Value)) {
@@ -21,25 +45,68 @@ function Test-ContainsNonAscii([string]$Value) {
     return [regex]::IsMatch($Value, '[^\x00-\x7F]')
 }
 
-function Resolve-AsciiSafeRoot {
-    $candidates = New-Object System.Collections.Generic.List[string]
-    foreach ($candidate in @(
-        $env:CODEX_WINDOWS_ASCII_ROOT,
-        'C:\Codex'
-    )) {
-        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
-            [void]$candidates.Add($candidate)
+function ConvertTo-ApprovedAsciiSafeRoot([string]$Candidate) {
+    if ([string]::IsNullOrWhiteSpace($Candidate) -or (Test-ContainsNonAscii $Candidate)) {
+        return $null
+    }
+
+    try {
+        $normalized = [System.IO.Path]::GetFullPath($Candidate.Trim()).TrimEnd([char[]]@('\', '/'))
+    }
+    catch {
+        return $null
+    }
+
+    # Only a dedicated direct child of a local drive is allowed. This keeps ACL
+    # changes and uninstall deletion boundaries away from user and system trees.
+    if ($normalized -notmatch '^[A-Za-z]:\\Codex(?:-[A-Za-z0-9._-]+)?$') {
+        return $null
+    }
+
+    if (Test-Path -LiteralPath $normalized) {
+        try {
+            $item = Get-Item -LiteralPath $normalized -Force -ErrorAction Stop
+            if ((-not $item.PSIsContainer) -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                return $null
+            }
+        }
+        catch {
+            return $null
         }
     }
 
-    foreach ($candidate in $candidates) {
-        $trimmed = $candidate.Trim().TrimEnd('\')
-        if (-not (Test-ContainsNonAscii $trimmed)) {
-            return $trimmed
+    return $normalized
+}
+
+function Resolve-AsciiSafeRoot {
+    if (-not [string]::IsNullOrWhiteSpace($env:CODEX_WINDOWS_ASCII_ROOT)) {
+        $customRoot = ConvertTo-ApprovedAsciiSafeRoot $env:CODEX_WINDOWS_ASCII_ROOT
+        if ([string]::IsNullOrWhiteSpace($customRoot)) {
+            throw "CODEX_WINDOWS_ASCII_ROOT must be an ASCII-only local drive root named Codex or Codex-<name>: $env:CODEX_WINDOWS_ASCII_ROOT"
         }
+        return $customRoot
     }
 
     return 'C:\Codex'
+}
+
+function Test-ManagedCodexHomePath([string]$PathValue) {
+    if ([string]::IsNullOrWhiteSpace($PathValue)) {
+        return $false
+    }
+
+    try {
+        $normalized = [System.IO.Path]::GetFullPath($PathValue).TrimEnd([char[]]@('\', '/'))
+    }
+    catch {
+        return $false
+    }
+
+    if ((Split-Path -Leaf $normalized) -ine '.codex') {
+        return $false
+    }
+
+    return -not [string]::IsNullOrWhiteSpace((ConvertTo-ApprovedAsciiSafeRoot (Split-Path -Parent $normalized)))
 }
 
 function Test-NeedsAsciiSafePaths {
@@ -131,11 +198,10 @@ function Get-CodexNpmCache {
 }
 
 Initialize-CodexPathSettings
-$script:NpmCommandOverride = $NpmCommandPath
-$script:DryRun = [bool]$DryRun
-$script:RequestedLogLevel = if ($TraceLog) {
+$script:NpmCommandOverride = $script:NpmCommandPathRequested
+$script:RequestedLogLevel = if ($script:TraceLogRequested) {
     'trace'
-} elseif ($VerboseLog) {
+} elseif ($script:VerboseLogRequested) {
     'verbose'
 } elseif (-not [string]::IsNullOrWhiteSpace($env:CODEX_INSTALL_LOG_LEVEL)) {
     $env:CODEX_INSTALL_LOG_LEVEL
@@ -161,11 +227,13 @@ function Initialize-AsciiSafeEnvironment {
     Ensure-CodexPathSettings
 
     if (-not $script:UseAsciiSafePaths) {
+        Clear-LegacyAsciiCodexHome
         return
     }
 
     Write-WarnMsg 'Detected non-ASCII characters in Windows user paths. Using an ASCII-only Codex root to avoid Node/npm/Codex native path issues.'
     Write-Info "ASCII Codex root: $script:CodexAsciiRoot"
+    $asciiRootExisted = Test-Path -LiteralPath $script:CodexAsciiRoot
 
     foreach ($dir in @(
         $script:CodexAsciiRoot,
@@ -180,21 +248,40 @@ function Initialize-AsciiSafeEnvironment {
         }
     }
 
-    # Lock ASCII-safe root directory to current user only.
-    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    try {
-        $aclArgs = @(
-            $script:CodexAsciiRoot, '/inheritance:r', '/grant:r',
-            "${currentUser}:(OI)(CI)F", '/Q'
-        )
-        & icacls @aclArgs 2>$null
-        Write-Info "Secured ASCII-safe root to current user: $currentUser"
-    } catch {
-        Write-WarnMsg "Unable to set ACL on ASCII-safe root. Ensure adequate permissions on: $script:CodexAsciiRoot"
+    # Only lock a newly created dedicated root. Existing validated roots may be
+    # legacy installer data, so preserve their ACL instead of rewriting it.
+    if (-not $asciiRootExisted) {
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        try {
+            $aclArgs = @(
+                $script:CodexAsciiRoot, '/inheritance:r', '/grant:r',
+                "${currentUser}:(OI)(CI)F", '/Q'
+            )
+            & icacls @aclArgs 2>$null
+            Write-Info "Secured new ASCII-safe root to current user: $currentUser"
+        } catch {
+            Write-WarnMsg "Unable to set ACL on new ASCII-safe root. Ensure adequate permissions on: $script:CodexAsciiRoot"
+        }
+    }
+    else {
+        Write-Info 'Using existing validated ASCII Codex root; preserving its ACL.'
     }
 
     $env:CODEX_HOME = $script:CodexHome
     [Environment]::SetEnvironmentVariable('CODEX_HOME', $script:CodexHome, 'User')
+}
+
+function Clear-LegacyAsciiCodexHome {
+    $userValue = [Environment]::GetEnvironmentVariable('CODEX_HOME', 'User')
+    if (Test-ManagedCodexHomePath $userValue) {
+        [Environment]::SetEnvironmentVariable('CODEX_HOME', $null, 'User')
+        Write-Info "Removed stale installer CODEX_HOME from User environment: $userValue"
+    }
+
+    if (Test-ManagedCodexHomePath $env:CODEX_HOME) {
+        Write-Info "Removed stale installer CODEX_HOME from current process: $env:CODEX_HOME"
+        Remove-Item Env:CODEX_HOME -ErrorAction SilentlyContinue
+    }
 }
 
 function Get-EnvState([string]$Name) {
@@ -281,7 +368,7 @@ function Write-PreflightSummary {
     Write-DebugMsg "NPM_CONFIG_CACHE: $(Get-EnvState 'NPM_CONFIG_CACHE')"
     Write-DebugMsg "NPM_CONFIG_USERCONFIG: $(Get-EnvState 'NPM_CONFIG_USERCONFIG')"
     Write-DebugMsg "Proxy env: HTTP_PROXY=$(Get-EnvState 'HTTP_PROXY'), HTTPS_PROXY=$(Get-EnvState 'HTTPS_PROXY'), ALL_PROXY=$(Get-EnvState 'ALL_PROXY'), NO_PROXY=$(Get-EnvState 'NO_PROXY')"
-    Write-DebugMsg "Options: ForceNode=$ForceNodeReinstall ForceCodex=$ForceCodexReinstall RemoveSystem=$RemoveSystemCodex SkipCrs=$SkipCrsConfig DryRun=$script:DryRun LogLevel=$script:CodexLogLevel"
+    Write-DebugMsg "Options: ForceNode=$script:ForceNodeReinstallRequested ForceCodex=$script:ForceCodexReinstallRequested RemoveSystem=$script:RemoveSystemCodexRequested SkipCrs=$script:SkipCrsConfigRequested DryRun=$script:DryRun LogLevel=$script:CodexLogLevel"
     Write-TraceMsg "PATH: $env:Path"
 }
 
@@ -495,6 +582,66 @@ function Normalize-ComparablePath([string]$PathValue) {
     }
 }
 
+function Test-PathMatchesAny([string]$PathValue, [string[]]$Candidates) {
+    $normalizedPath = Normalize-ComparablePath $PathValue
+    if ([string]::IsNullOrWhiteSpace($normalizedPath)) {
+        return $false
+    }
+
+    foreach ($candidate in $Candidates) {
+        $normalizedCandidate = Normalize-ComparablePath $candidate
+        if ((-not [string]::IsNullOrWhiteSpace($normalizedCandidate)) -and
+            ($normalizedPath -ieq $normalizedCandidate)) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
+function Clear-InstallerNpmEnvironmentOverrides {
+    Ensure-CodexPathSettings
+
+    $knownPrefixes = @(
+        $script:CodexNpmPrefix,
+        (Join-Path $script:CodexAsciiRoot 'npm')
+    )
+    $knownCaches = @(
+        $script:CodexNpmCache,
+        (Join-Path $script:CodexAsciiRoot 'npm-cache')
+    )
+
+    foreach ($entry in @(
+        @{ Name = 'NPM_CONFIG_PREFIX'; Paths = $knownPrefixes },
+        @{ Name = 'NPM_CONFIG_CACHE'; Paths = $knownCaches }
+    )) {
+        $userValue = [Environment]::GetEnvironmentVariable($entry.Name, 'User')
+        if (Test-PathMatchesAny $userValue $entry.Paths) {
+            [Environment]::SetEnvironmentVariable($entry.Name, $null, 'User')
+            Write-Info "Removed legacy installer $($entry.Name) from User environment."
+        }
+
+        $processValue = [Environment]::GetEnvironmentVariable($entry.Name, 'Process')
+        if (Test-PathMatchesAny $processValue $entry.Paths) {
+            Remove-Item "Env:$($entry.Name)" -ErrorAction SilentlyContinue
+        }
+    }
+
+    $knownRoot = $script:CodexAsciiRoot
+    foreach ($scope in @('User', 'Process')) {
+        $value = [Environment]::GetEnvironmentVariable('NPM_CONFIG_USERCONFIG', $scope)
+        if ((-not [string]::IsNullOrWhiteSpace($value)) -and (Test-PathUnderRoot $value $knownRoot)) {
+            if ($scope -eq 'User') {
+                [Environment]::SetEnvironmentVariable('NPM_CONFIG_USERCONFIG', $null, 'User')
+            }
+            else {
+                Remove-Item Env:NPM_CONFIG_USERCONFIG -ErrorAction SilentlyContinue
+            }
+            Write-Info "Removed legacy installer NPM_CONFIG_USERCONFIG from $scope environment."
+        }
+    }
+}
+
 function Test-PathUnderRoot([string]$PathValue, [string]$RootValue) {
     $path = Normalize-ComparablePath $PathValue
     $root = Normalize-ComparablePath $RootValue
@@ -685,6 +832,194 @@ function Resolve-NpmCommandPath {
     }
 
     return $null
+}
+
+function Get-NpmConfigValue([string]$Name) {
+    $npmPath = Resolve-NpmCommandPath
+    if ([string]::IsNullOrWhiteSpace($npmPath)) {
+        return $null
+    }
+
+    $savedErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = & $npmPath config get $Name 2>$null
+        $exitCode = $LASTEXITCODE
+    }
+    catch {
+        return $null
+    }
+    finally {
+        $ErrorActionPreference = $savedErrorAction
+    }
+
+    if ($exitCode -ne 0) {
+        return $null
+    }
+
+    $value = (@($output) -join "`n").Trim()
+    if ([string]::IsNullOrWhiteSpace($value) -or $value -in @('undefined', 'null')) {
+        return $null
+    }
+
+    return $value
+}
+
+function ConvertTo-DisplayNetworkValue([string]$Value) {
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return '<not set>'
+    }
+
+    try {
+        $uri = [Uri]$Value.Trim()
+        if ($uri.UserInfo) {
+            return '{0}://***@{1}' -f $uri.Scheme, $uri.Authority.Substring($uri.UserInfo.Length + 1)
+        }
+    }
+    catch {
+    }
+
+    return $Value.Trim()
+}
+
+function Test-IsLegacyTaobaoRegistry([Uri]$RegistryUri) {
+    return ($RegistryUri.Host -ieq 'registry.npm.taobao.org')
+}
+
+function Get-NpmRegistryForInstall {
+    $rawRegistry = if (-not [string]::IsNullOrWhiteSpace($script:NpmRegistryRequested)) {
+        $script:NpmRegistryRequested
+    }
+    else {
+        Get-NpmConfigValue 'registry'
+    }
+
+    if ([string]::IsNullOrWhiteSpace($rawRegistry)) {
+        $rawRegistry = 'https://registry.npmjs.org/'
+        Write-WarnMsg "npm registry was not available from configuration; using default: $rawRegistry"
+    }
+
+    try {
+        $registryUri = [Uri]$rawRegistry.Trim()
+    }
+    catch {
+        throw "Invalid npm registry URL: $rawRegistry"
+    }
+
+    if (-not $registryUri.IsAbsoluteUri -or $registryUri.Scheme -notin @('http', 'https') -or
+        [string]::IsNullOrWhiteSpace($registryUri.Host)) {
+        throw "npm registry must be an absolute http(s) URL: $rawRegistry"
+    }
+
+    if ([string]::IsNullOrWhiteSpace($script:NpmRegistryRequested) -and (Test-IsLegacyTaobaoRegistry $registryUri)) {
+        $script:NpmRegistryFallbackUsed = $true
+        $fallbackRegistry = 'https://registry.npmmirror.com'
+        Write-WarnMsg "Detected deprecated npm registry: $rawRegistry"
+        Write-WarnMsg "Using domestic mirror for this installation only: $fallbackRegistry (npm configuration will not be changed)."
+        return $fallbackRegistry
+    }
+
+    return $registryUri.AbsoluteUri.TrimEnd('/')
+}
+
+function Write-NpmNetworkDiagnostics([string]$Registry) {
+    $registryUri = [Uri]$Registry
+    Write-Info "npm registry: $Registry"
+    if ($script:NpmRegistryRequested) {
+        Write-Info 'npm registry source: -NpmRegistry command-line override'
+    }
+    elseif ($script:NpmRegistryFallbackUsed) {
+        Write-Info 'npm registry source: automatic fallback from deprecated registry.npm.taobao.org'
+    }
+    else {
+        Write-Info 'npm registry source: npm user/system configuration'
+    }
+
+    $proxyNames = @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')
+    $proxySummary = foreach ($name in $proxyNames) {
+        "$name=$(ConvertTo-DisplayNetworkValue ([Environment]::GetEnvironmentVariable($name)))"
+    }
+    Write-Info ('Proxy environment: ' + ($proxySummary -join '; '))
+
+    $npmProxy = ConvertTo-DisplayNetworkValue (Get-NpmConfigValue 'proxy')
+    $npmHttpsProxy = ConvertTo-DisplayNetworkValue (Get-NpmConfigValue 'https-proxy')
+    $npmNoProxy = ConvertTo-DisplayNetworkValue (Get-NpmConfigValue 'noproxy')
+    Write-Info "npm proxy config: proxy=$npmProxy; https-proxy=$npmHttpsProxy; noproxy=$npmNoProxy"
+
+    try {
+        $addresses = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+            Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -ne '0.0.0.0' } |
+            Select-Object -ExpandProperty IPAddress -Unique)
+        $gateways = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_.NextHop) } |
+            Select-Object -ExpandProperty NextHop -Unique)
+        Write-Info "Local IPv4: $(if ($addresses.Count) { $addresses -join ', ' } else { '<not available>' })"
+        Write-Info "Default gateway: $(if ($gateways.Count) { $gateways -join ', ' } else { '<not available>' })"
+    }
+    catch {
+        Write-WarnMsg "Local network interface details unavailable: $($_.Exception.Message)"
+    }
+
+    try {
+        $dnsAddresses = @([System.Net.Dns]::GetHostAddresses($registryUri.DnsSafeHost) |
+            Select-Object -ExpandProperty IPAddressToString -Unique)
+        Write-Info "DNS $($registryUri.DnsSafeHost): $(if ($dnsAddresses.Count) { $dnsAddresses -join ', ' } else { '<no address>' })"
+    }
+    catch {
+        Write-WarnMsg "DNS lookup failed for $($registryUri.DnsSafeHost): $($_.Exception.Message)"
+    }
+
+    if (Get-Command Test-NetConnection -ErrorAction SilentlyContinue) {
+        try {
+            $tcpOk = Test-NetConnection -ComputerName $registryUri.DnsSafeHost -Port $registryUri.Port -InformationLevel Quiet -WarningAction SilentlyContinue
+            Write-Info "TCP $($registryUri.DnsSafeHost):$($registryUri.Port): $(if ($tcpOk) { 'reachable' } else { 'unreachable' })"
+        }
+        catch {
+            Write-WarnMsg "TCP probe failed for $($registryUri.DnsSafeHost):$($registryUri.Port): $($_.Exception.Message)"
+        }
+    }
+}
+
+function Test-NpmRegistryReachability([string]$Registry) {
+    $npmPath = Resolve-NpmCommandPath
+    if ([string]::IsNullOrWhiteSpace($npmPath)) {
+        throw 'npm was not found; cannot validate the npm registry before download.'
+    }
+
+    Write-NpmNetworkDiagnostics $Registry
+    Write-Info "Testing npm registry before download: $Registry"
+    $savedErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $probeOutput = @(& $npmPath ping --registry $Registry --fetch-timeout 10000 --fetch-retries 0 2>&1)
+        $probeExit = $LASTEXITCODE
+    }
+    catch {
+        $probeOutput = @($_.Exception.Message)
+        $probeExit = 1
+    }
+    finally {
+        $ErrorActionPreference = $savedErrorAction
+    }
+
+    foreach ($line in $probeOutput) {
+        $text = "$line".Trim()
+        if (-not [string]::IsNullOrWhiteSpace($text)) {
+            Write-Info "[npm ping] $text"
+        }
+    }
+
+    if ($probeExit -ne 0) {
+        $hint = if ($Registry -match '(?i)registry\.npm\.taobao\.org') {
+            '这是已废弃的旧淘宝域名，建议改用 https://registry.npmmirror.com 或 https://registry.npmjs.org。'
+        }
+        else {
+            '请检查 registry 地址、系统时间、代理和证书链。'
+        }
+        throw "npm registry 不可达或 TLS 证书校验失败: $Registry。$hint 不要通过 strict-ssl=false 绕过证书校验。"
+    }
+
+    Write-Ok "npm registry reachable: $Registry"
 }
 
 function Add-SystemCodexCandidate {
@@ -972,14 +1307,8 @@ function Ensure-NpmUserPrefix {
     New-Item -ItemType Directory -Path $target -Force | Out-Null
     New-Item -ItemType Directory -Path $cache -Force | Out-Null
 
-    Remove-Item Env:NPM_CONFIG_PREFIX -ErrorAction SilentlyContinue
-    Remove-Item Env:NPM_CONFIG_CACHE -ErrorAction SilentlyContinue
-    Remove-Item Env:NPM_CONFIG_USERCONFIG -ErrorAction SilentlyContinue
-    [Environment]::SetEnvironmentVariable('NPM_CONFIG_PREFIX', $null, 'User')
-    [Environment]::SetEnvironmentVariable('NPM_CONFIG_CACHE', $null, 'User')
-    [Environment]::SetEnvironmentVariable('NPM_CONFIG_USERCONFIG', $null, 'User')
-
-    Write-Info "Codex npm prefix for this install: $target"
+    Clear-InstallerNpmEnvironmentOverrides
+    Write-Info "Codex npm prefix for this install: $target (passed explicitly to npm; user npm config is unchanged)"
 }
 
 function Resolve-NodeInstallDir {
@@ -1476,14 +1805,14 @@ function Ensure-Node {
         }
     }
 
-    if ($preexistingNodeReady -and -not $ForceNodeReinstall) {
+    if ($preexistingNodeReady -and -not $script:ForceNodeReinstallRequested) {
         Write-Info 'Node.js and npm already present.'
         Write-Ok ("Node.js: " + (node -v))
         Write-Ok ("npm: " + (npm -v))
         return
     }
 
-    if ($ForceNodeReinstall -and (Test-Path $UserNodeRoot)) {
+    if ($script:ForceNodeReinstallRequested -and (Test-Path $UserNodeRoot)) {
         Write-Info "Force reinstall requested; existing user Node.js install will be replaced atomically: $UserNodeRoot"
     }
 
@@ -1766,7 +2095,22 @@ function Install-CodexPackage {
 
     $npmPrefixForInstall = Get-CodexNpmPrefix
     $npmCacheForInstall = Get-CodexNpmCache
-    & npm install -g --prefix $npmPrefixForInstall --cache $npmCacheForInstall '@openai/codex'
+    $npmPath = Resolve-NpmCommandPath
+    if ([string]::IsNullOrWhiteSpace($npmPath)) {
+        throw 'npm was not found before Codex installation.'
+    }
+    $registryForInstall = Get-NpmRegistryForInstall
+    Test-NpmRegistryReachability $registryForInstall
+
+    $npmInstallArgs = @(
+        'install',
+        '-g',
+        '--prefix', $npmPrefixForInstall,
+        '--cache', $npmCacheForInstall,
+        '--registry', $registryForInstall,
+        '@openai/codex'
+    )
+    & $npmPath @npmInstallArgs
     $installExit = $LASTEXITCODE
     if ($installExit -eq 0) {
         return
@@ -1791,7 +2135,7 @@ function Install-CodexPackage {
 
     $npmPrefixForInstall = Get-CodexNpmPrefix
     $npmCacheForInstall = Get-CodexNpmCache
-    & npm install -g --prefix $npmPrefixForInstall --cache $npmCacheForInstall '@openai/codex'
+    & $npmPath @npmInstallArgs
     $retryExit = $LASTEXITCODE
     if ($retryExit -ne 0) {
         throw "npm install -g @openai/codex failed (exit $retryExit). Close terminals/tools using codex.exe and retry."
@@ -1804,7 +2148,7 @@ function Ensure-Codex {
     $userNpmBinDir = Get-CodexNpmPrefix
 
     Write-Info 'Checking for system-level Codex CLI before user install...'
-    if ($RemoveSystemCodex) {
+    if ($script:RemoveSystemCodexRequested) {
         Ensure-NoSystemCodex $userNpmBinDir
     }
     else {
@@ -1813,14 +2157,14 @@ function Ensure-Codex {
     Ensure-NpmUserPrefix
     $npmBinDir = Resolve-NpmGlobalBinDir
 
-    if ($ForceCodexReinstall) {
+    if ($script:ForceCodexReinstallRequested) {
         Write-Info 'Force reinstall requested: uninstalling existing Codex CLI...'
         $npmPrefixForUninstall = Get-CodexNpmPrefix
         npm uninstall -g --prefix $npmPrefixForUninstall '@openai/codex' | Out-Null
     }
 
     $existingCodexVersion = $null
-    if (-not $ForceCodexReinstall) {
+    if (-not $script:ForceCodexReinstallRequested) {
         try {
             $userCodexCmd = Join-Path $npmBinDir 'codex.cmd'
             if (Test-Path $userCodexCmd) {
@@ -1872,10 +2216,10 @@ function Configure-CrsFiles {
     $codexDir = $script:CodexHome
 
     Write-Info 'Starting CRS configuration...'
-    Write-Info 'Please provide values for base_url and CRS_OAI_KEY.'
+    Write-Info 'Please provide values for base_url and OPENAI_API_KEY.'
 
-    $baseUrlInput = Read-RequiredInput 'Enter CRS base_url (must expose /responses, example: http://x.x.x.x:10086/openai)'
-    $crsKey = Read-SecretInput 'Enter CRS_OAI_KEY (input hidden)'
+    $baseUrlInput = Read-RequiredInput 'Enter CRS 2.0 base_url (must expose /responses, example: https://your-crs-host:8443)'
+    $openAiKey = Read-SecretInput 'Enter OPENAI_API_KEY / CRS 2.0 token (input hidden)'
     $baseUrl = Resolve-CrsBaseUrl $baseUrlInput
 
     if ($script:UseAsciiSafePaths) {
@@ -1884,43 +2228,26 @@ function Configure-CrsFiles {
     }
 
     $configToml = @"
-model_provider = "crs"
-model = "gpt-5.4"
+model_provider = "OpenAI"
+model = "gpt-5.5"
 review_model = "gpt-5.4"
 model_reasoning_effort = "xhigh"
-disable_response_storage = true
-network_access = "enabled"
-preferred_auth_method = "apikey"
 
 sandbox_mode = "danger-full-access"
 approval_policy = "never"
-# 正常模式：
+# 受限模式：用下面两项替换上面两项
 # sandbox_mode = "workspace-write"
 # approval_policy = "on-request"
 
-[model_providers.crs]
-name = "crs"
+[model_providers.OpenAI]
+name = "OpenAI"
 base_url = "$baseUrl"
-wire_api = "responses"
-requires_openai_auth = false
-env_key = "CRS_OAI_KEY"
-
-[features]
-# 实际已去除
-tui_app_server = false
-# 关闭MCP和 工具 / 列表 / 发现/建议
-apps = false
-
-[notice.model_migrations]
-"gpt-5.1-codex-max" = "gpt-5.4"
-"gpt-5.2" = "gpt-5.4"
+requires_openai_auth = true
 "@
 
-    $authJson = @"
-{
-  "OPENAI_API_KEY": null
-}
-"@
+    $authJson = (@{
+        OPENAI_API_KEY = $openAiKey
+    } | ConvertTo-Json -Depth 3)
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     if ($CleanExistingConfig) {
@@ -1934,10 +2261,15 @@ apps = false
         -Encoding $utf8NoBom `
         -CleanExistingConfig:$CleanExistingConfig
 
-    [Environment]::SetEnvironmentVariable('CRS_OAI_KEY', $crsKey, 'User')
-    $env:CRS_OAI_KEY = $crsKey
+    try {
+        [Environment]::SetEnvironmentVariable('CRS_OAI_KEY', $null, 'User')
+    }
+    catch {
+        Write-WarnMsg "Failed to clear legacy CRS_OAI_KEY from USER environment variables: $($_.Exception.Message)"
+    }
+    Remove-Item Env:CRS_OAI_KEY -ErrorAction SilentlyContinue
 
-    Write-Ok 'Saved CRS_OAI_KEY to USER environment variables.'
+    Write-Ok 'Saved OPENAI_API_KEY to auth.json.'
     Remove-CrsBackupsAfterSuccess -BackupPaths $backupPaths
 }
 
@@ -1945,22 +2277,22 @@ Write-Info 'Starting install for Codex CLI and dependencies...'
 Write-PreflightSummary
 
 if ($script:DryRun) {
-    if (-not [string]::IsNullOrWhiteSpace($UninstallSystemCodexPrefix)) {
-        Write-Info "Dry run: would uninstall system-level Codex under: $UninstallSystemCodexPrefix"
+    if (-not [string]::IsNullOrWhiteSpace($script:UninstallSystemCodexPrefixRequested)) {
+        Write-Info "Dry run: would uninstall system-level Codex under: $script:UninstallSystemCodexPrefixRequested"
     }
     Write-Ok 'Dry run complete. No files, environment variables, packages, processes, or PATH entries were changed.'
     exit 0
 }
 
-if (-not [string]::IsNullOrWhiteSpace($UninstallSystemCodexPrefix)) {
-    [void](Invoke-NpmUninstallCodexAtPrefix $UninstallSystemCodexPrefix)
-    Remove-KnownSystemCodexFiles $UninstallSystemCodexPrefix
+if (-not [string]::IsNullOrWhiteSpace($script:UninstallSystemCodexPrefixRequested)) {
+    [void](Invoke-NpmUninstallCodexAtPrefix $script:UninstallSystemCodexPrefixRequested)
+    Remove-KnownSystemCodexFiles $script:UninstallSystemCodexPrefixRequested
 
     $remainingSystemCodex = @(Find-SystemCodexInstalls -UserNpmBinDir $null | Where-Object {
-        $_.PrefixDir -ieq (Normalize-ComparablePath $UninstallSystemCodexPrefix)
+        $_.PrefixDir -ieq (Normalize-ComparablePath $script:UninstallSystemCodexPrefixRequested)
     })
     if ($remainingSystemCodex.Count -gt 0) {
-        throw "System-level Codex CLI remains under: $UninstallSystemCodexPrefix"
+        throw "System-level Codex CLI remains under: $script:UninstallSystemCodexPrefixRequested"
     }
 
     exit 0
@@ -1978,7 +2310,7 @@ catch {
 Ensure-Node
 Ensure-Codex
 
-if (-not $SkipCrsConfig) {
+if (-not $script:SkipCrsConfigRequested) {
     Configure-CrsFiles -CleanExistingConfig:$cleanExistingConfig
 }
 

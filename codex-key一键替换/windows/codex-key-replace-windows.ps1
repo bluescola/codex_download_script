@@ -1,254 +1,166 @@
-﻿$ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
 
 function Confirm-Create {
   param([string]$Target)
-  $reply = Read-Host "未找到 $Target，是否创建？[y/N]"
+  $reply = Read-Host "Not found: $Target. Create it? [y/N]"
   if ($reply -match '^[yY]') { return $true }
-  Write-Host "已中止：需要 $Target"
+  Write-Host "Aborted: $Target is required."
   exit 1
 }
 
-function Read-SecretPlain {
-  param([string]$Prompt)
-  $secure = Read-Host $Prompt -AsSecureString
-  $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-  try {
-    return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
-  }
-  finally {
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+function Backup-IfExists {
+  param([string]$PathValue)
+  if (Test-Path -LiteralPath $PathValue) {
+    $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    Copy-Item -LiteralPath $PathValue -Destination ($PathValue + ".bak.$timestamp") -Force
   }
 }
 
-function Escape-TomlBasicString {
-  param([string]$Value)
-  if ($null -eq $Value) { return '' }
-  return $Value.Replace('\', '\\').Replace('"', '\"')
-}
-
-function Backup-FileIfExists {
-  param([string]$Path)
-  if (-not (Test-Path -LiteralPath $Path)) { return }
-  $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-  Copy-Item -LiteralPath $Path -Destination "$Path.bak.$timestamp" -Force
-}
-
-function Write-Utf8NoBom {
-  param(
-    [string]$Path,
-    [string]$Content
-  )
-  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-  [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
-}
-
-function New-DefaultCodexConfig {
-  param([string]$EscapedBaseUrl)
-  return @"
-model_provider = "crs"
-model = "gpt-5.4"
-review_model = "gpt-5.4"
-model_reasoning_effort = "xhigh"
-disable_response_storage = true
-network_access = "enabled"
-preferred_auth_method = "apikey"
-
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
-# 正常模式：
-# sandbox_mode = "workspace-write"
-# approval_policy = "on-request"
-
-[model_providers.crs]
-name = "crs"
-base_url = "$EscapedBaseUrl"
-wire_api = "responses"
-requires_openai_auth = false
-env_key = "CRS_OAI_KEY"
-
-[features]
-# 实际已去除
-tui_app_server = false
-# 关闭MCP和 工具 / 列表 / 发现/建议
-apps = false
-
-[notice.model_migrations]
-"gpt-5.1-codex-max" = "gpt-5.4"
-"gpt-5.2" = "gpt-5.4"
-"@
-}
-
-function Upsert-TomlRootKey {
-  param(
-    [string]$Content,
-    [string]$Key,
-    [string]$NewLine
-  )
-
-  $lines = if ([string]::IsNullOrEmpty($Content)) { @() } else { $Content -split "`r?`n" }
-  $result = New-Object System.Collections.Generic.List[string]
-  $keyWritten = $false
-  $enteredSection = $false
-  $escapedKey = [regex]::Escape($Key)
-
-  foreach ($line in $lines) {
-    if (-not $enteredSection -and $line -match '^\s*\[[^\]]+\]\s*$') {
-      if (-not $keyWritten) {
-        [void]$result.Add($NewLine)
-        $keyWritten = $true
-      }
-      $enteredSection = $true
-    }
-
-    if (-not $enteredSection -and ($line -match "^\s*$escapedKey\s*=")) {
-      if (-not $keyWritten) {
-        [void]$result.Add($NewLine)
-        $keyWritten = $true
-      }
-      continue
-    }
-
-    [void]$result.Add($line)
-  }
-
-  if (-not $keyWritten) {
-    [void]$result.Add($NewLine)
-  }
-
-  return (($result.ToArray() -join "`r`n").TrimEnd("`r", "`n") + "`r`n")
-}
-
-function Insert-TomlCommentBeforeSection {
-  param(
-    [string]$Content,
-    [string]$Section,
-    [string]$Comment
-  )
-
-  $lines = if ([string]::IsNullOrEmpty($Content)) { @() } else { $Content -split "`r?`n" }
-  $result = New-Object System.Collections.Generic.List[string]
-  $done = $false
-
-  foreach ($line in $lines) {
-    if ($line -eq $Comment) { continue }
-    if (-not $done -and $line -match '^\s*\[([^\]]+)\]\s*$' -and $matches[1].Trim() -ieq $Section) {
-      [void]$result.Add($Comment)
-      $done = $true
-    }
-    [void]$result.Add($line)
-  }
-
-  return (($result.ToArray() -join "`r`n").TrimEnd("`r", "`n") + "`r`n")
-}
-
-function Insert-TomlCommentBeforeKeyInSection {
-  param(
-    [string]$Content,
-    [string]$Section,
-    [string]$Key,
-    [string]$Comment
-  )
-
-  $lines = if ([string]::IsNullOrEmpty($Content)) { @() } else { $Content -split "`r?`n" }
-  $result = New-Object System.Collections.Generic.List[string]
-  $inTarget = $false
-  $done = $false
-  $escapedKey = [regex]::Escape($Key)
-
-  foreach ($line in $lines) {
-    if ($line -eq $Comment) { continue }
-    if ($line -match '^\s*\[([^\]]+)\]\s*$') {
-      $inTarget = ($matches[1].Trim() -ieq $Section)
-      [void]$result.Add($line)
-      continue
-    }
-
-    if ($inTarget -and ($line -match "^\s*$escapedKey\s*=")) {
-      if (-not $done) {
-        [void]$result.Add($Comment)
-        $done = $true
-      }
-      [void]$result.Add($line)
-      continue
-    }
-
-    [void]$result.Add($line)
-  }
-
-  return (($result.ToArray() -join "`r`n").TrimEnd("`r", "`n") + "`r`n")
-}
-
-function Upsert-TomlKeyInSection {
-  param(
-    [string]$Content,
-    [string]$Section,
-    [string]$Key,
-    [string]$NewLine
-  )
-
-  $lines = if ([string]::IsNullOrEmpty($Content)) { @() } else { $Content -split "`r?`n" }
-  $result = New-Object System.Collections.Generic.List[string]
-  $sectionFound = $false
-  $inTarget = $false
-  $keyWritten = $false
-  $escapedKey = [regex]::Escape($Key)
-
-  foreach ($line in $lines) {
-    if ($line -match '^\s*\[([^\]]+)\]\s*$') {
-      if ($inTarget -and -not $keyWritten) {
-        [void]$result.Add($NewLine)
-        $keyWritten = $true
-      }
-      $inTarget = ($matches[1].Trim() -ieq $Section)
-      if ($inTarget) {
-        $sectionFound = $true
-        $keyWritten = $false
-      }
-      [void]$result.Add($line)
-      continue
-    }
-
-    if ($inTarget -and ($line -match "^\s*$escapedKey\s*=")) {
-      if (-not $keyWritten) {
-        [void]$result.Add($NewLine)
-        $keyWritten = $true
-      }
-      continue
-    }
-
-    [void]$result.Add($line)
-  }
-
-  if ($inTarget -and -not $keyWritten) {
-    [void]$result.Add($NewLine)
-  }
-
-  if (-not $sectionFound) {
-    if ($result.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($result[$result.Count - 1])) {
-      [void]$result.Add('')
-    }
-    [void]$result.Add("[$Section]")
-    [void]$result.Add($NewLine)
-  }
-
-  return (($result.ToArray() -join "`r`n").TrimEnd("`r", "`n") + "`r`n")
-}
-
-$baseUrl = (Read-Host '请输入 base_url').Trim()
-$crsKey = (Read-SecretPlain '请输入 CRS_OAI_KEY（隐藏输入）').Trim()
-if ([string]::IsNullOrWhiteSpace($baseUrl) -or [string]::IsNullOrWhiteSpace($crsKey)) {
-  Write-Host 'base_url 和 CRS_OAI_KEY 不能为空'
-  exit 1
-}
-
-$codexDir = if (-not [string]::IsNullOrWhiteSpace($env:CODEX_HOME)) {
-  $env:CODEX_HOME
-} else {
-  Join-Path $HOME '.codex'
-}
+$codexDir = if ([string]::IsNullOrWhiteSpace($env:CODEX_HOME)) { Join-Path $HOME '.codex' } else { $env:CODEX_HOME }
 $configPath = Join-Path $codexDir 'config.toml'
 $authPath = Join-Path $codexDir 'auth.json'
+
+function Get-CurrentBaseUrl {
+  param([string]$PathValue)
+  if (-not (Test-Path -LiteralPath $PathValue)) { return $null }
+  $match = Select-String -LiteralPath $PathValue -Pattern '^\s*base_url\s*=\s*"([^"]+)"' -List -ErrorAction SilentlyContinue
+  if ($match) { return $match.Matches[0].Groups[1].Value }
+  return $null
+}
+
+function Get-CurrentOpenAiKey {
+  param([string]$PathValue)
+  if (-not (Test-Path -LiteralPath $PathValue)) { return $null }
+  try {
+    $raw = Get-Content -Raw -LiteralPath $PathValue
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    $auth = $raw | ConvertFrom-Json
+    if ($auth.PSObject.Properties.Name -contains 'OPENAI_API_KEY') {
+      return [string]$auth.OPENAI_API_KEY
+    }
+  }
+  catch {
+    return $null
+  }
+  return $null
+}
+
+function Format-MaskedSecret {
+  param([string]$Value)
+  if ([string]::IsNullOrWhiteSpace($Value)) { return '<not found>' }
+  if ($Value.Length -le 10) { return '***' }
+  return ($Value.Substring(0, [Math]::Min(6, $Value.Length)) + '...' + $Value.Substring($Value.Length - 4))
+}
+
+function Remove-ControlCharacters {
+  param([string]$Value)
+  if ($null -eq $Value) {
+    return ''
+  }
+
+  return ([regex]::Replace($Value, '[\x00-\x1F\x7F]', '')).Trim()
+}
+
+function Test-ContainsControlCharacters {
+  param([string]$Value)
+  if ($null -eq $Value) {
+    return $false
+  }
+
+  return [regex]::IsMatch($Value, '[\x00-\x1F\x7F]')
+}
+
+function Write-ControlCharacterInputWarning {
+  Write-Host 'Input contained console control characters and they were removed.' -ForegroundColor Yellow
+  Write-Host 'In legacy Windows console, Ctrl+V may be entered as a hidden character instead of paste. Use right-click paste, Shift+Insert, or Windows Terminal.' -ForegroundColor Yellow
+}
+
+function Write-SecretPasteHint {
+  Write-Host 'When pasting OPENAI_API_KEY in legacy Windows console, use right-click paste or Shift+Insert. Do not use Ctrl+V unless you are in Windows Terminal.' -ForegroundColor Cyan
+}
+
+function Show-Crs2ReferenceConfig {
+  param(
+    [string]$BaseUrl,
+    [string]$OpenAiKey
+  )
+
+  Write-Host ''
+  Write-Host 'Current CRS 2.0 reference config from config.toml/auth.json (key masked):'
+  if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
+    Write-Host '  base_url = <not found>'
+  }
+  else {
+    Write-Host "  base_url = `"$BaseUrl`""
+  }
+  Write-Host ("  OPENAI_API_KEY = {0}" -f (Format-MaskedSecret $OpenAiKey))
+  Write-Host 'Enter the new CRS 2.0 / OpenAI-compatible config. Press Enter to keep the current value.'
+  Write-Host ''
+}
+
+function Read-RequiredValue {
+  param(
+    [string]$Prompt,
+    [string]$DefaultValue
+  )
+
+  while ($true) {
+    $displayPrompt = if ([string]::IsNullOrWhiteSpace($DefaultValue)) { $Prompt } else { "$Prompt [Enter keeps current]" }
+    $rawValue = Read-Host $displayPrompt
+    if (Test-ContainsControlCharacters $rawValue) {
+      Write-ControlCharacterInputWarning
+    }
+
+    $value = Remove-ControlCharacters $rawValue
+    if ([string]::IsNullOrWhiteSpace($value) -and -not [string]::IsNullOrWhiteSpace($DefaultValue)) {
+      return $DefaultValue
+    }
+    if (-not [string]::IsNullOrWhiteSpace($value)) {
+      return $value
+    }
+    Write-Host 'Input cannot be empty. Please try again.'
+  }
+}
+
+function Read-SecretValue {
+  param(
+    [string]$Prompt,
+    [string]$DefaultValue
+  )
+
+  while ($true) {
+    $displayPrompt = if ([string]::IsNullOrWhiteSpace($DefaultValue)) { $Prompt } else { "$Prompt [Enter keeps current]" }
+    $secure = Read-Host $displayPrompt -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try {
+      $value = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    }
+    finally {
+      [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+
+    if (Test-ContainsControlCharacters $value) {
+      Write-ControlCharacterInputWarning
+    }
+    $value = Remove-ControlCharacters $value
+
+    if ([string]::IsNullOrWhiteSpace($value) -and -not [string]::IsNullOrWhiteSpace($DefaultValue)) {
+      return $DefaultValue
+    }
+    if (-not [string]::IsNullOrWhiteSpace($value)) {
+      return $value
+    }
+    Write-Host 'Input cannot be empty. Please try again.'
+  }
+}
+
+$currentBaseUrl = Get-CurrentBaseUrl $configPath
+$currentOpenAiKey = Get-CurrentOpenAiKey $authPath
+Show-Crs2ReferenceConfig -BaseUrl $currentBaseUrl -OpenAiKey $currentOpenAiKey
+
+$baseUrl = Read-RequiredValue 'Enter CRS 2.0 base_url (example: https://your-crs-host:8443)' $currentBaseUrl
+Write-SecretPasteHint
+$openAiKey = Read-SecretValue 'Enter OPENAI_API_KEY / CRS 2.0 token' $currentOpenAiKey
 
 if (-not (Test-Path -LiteralPath $codexDir)) {
   if (Confirm-Create $codexDir) {
@@ -256,62 +168,53 @@ if (-not (Test-Path -LiteralPath $codexDir)) {
   }
 }
 
-$escapedBase = Escape-TomlBasicString $baseUrl
-$content = ''
-if (Test-Path -LiteralPath $configPath) {
-  $content = Get-Content -LiteralPath $configPath -Raw -ErrorAction SilentlyContinue
-  Backup-FileIfExists $configPath
-}
-elseif (Confirm-Create $configPath) {
-  $content = New-DefaultCodexConfig $escapedBase
+if (-not (Test-Path -LiteralPath $configPath)) {
+  if (Confirm-Create $configPath) {
+    New-Item -ItemType File -Path $configPath -Force | Out-Null
+  }
 }
 
-$wasRequiresTrue = $content -match '(?im)^\s*requires_openai_auth\s*=\s*true\s*$'
-if (-not [string]::IsNullOrWhiteSpace($content)) {
-  $content = Upsert-TomlRootKey -Content $content -Key 'model_provider' -NewLine 'model_provider = "crs"'
-  $content = Upsert-TomlRootKey -Content $content -Key 'model' -NewLine 'model = "gpt-5.4"'
-  $content = Upsert-TomlRootKey -Content $content -Key 'review_model' -NewLine 'review_model = "gpt-5.4"'
-  $content = Upsert-TomlRootKey -Content $content -Key 'model_reasoning_effort' -NewLine 'model_reasoning_effort = "xhigh"'
-  $content = Upsert-TomlRootKey -Content $content -Key 'disable_response_storage' -NewLine 'disable_response_storage = true'
-  $content = Upsert-TomlRootKey -Content $content -Key 'network_access' -NewLine 'network_access = "enabled"'
-  $content = Upsert-TomlRootKey -Content $content -Key 'preferred_auth_method' -NewLine 'preferred_auth_method = "apikey"'
-  $content = Upsert-TomlRootKey -Content $content -Key 'sandbox_mode' -NewLine 'sandbox_mode = "danger-full-access"'
-  $content = Upsert-TomlRootKey -Content $content -Key 'approval_policy' -NewLine 'approval_policy = "never"'
-  $content = Upsert-TomlKeyInSection -Content $content -Section 'model_providers.crs' -Key 'name' -NewLine 'name = "crs"'
-  $content = Upsert-TomlKeyInSection -Content $content -Section 'model_providers.crs' -Key 'base_url' -NewLine "base_url = `"$escapedBase`""
-  $content = Upsert-TomlKeyInSection -Content $content -Section 'model_providers.crs' -Key 'wire_api' -NewLine 'wire_api = "responses"'
-  $content = Upsert-TomlKeyInSection -Content $content -Section 'model_providers.crs' -Key 'requires_openai_auth' -NewLine 'requires_openai_auth = false'
-  $content = Upsert-TomlKeyInSection -Content $content -Section 'model_providers.crs' -Key 'env_key' -NewLine 'env_key = "CRS_OAI_KEY"'
-  $content = Upsert-TomlKeyInSection -Content $content -Section 'features' -Key 'tui_app_server' -NewLine 'tui_app_server = false'
-  $content = Upsert-TomlKeyInSection -Content $content -Section 'features' -Key 'apps' -NewLine 'apps = false'
-  $content = Upsert-TomlKeyInSection -Content $content -Section 'notice.model_migrations' -Key '"gpt-5.1-codex-max"' -NewLine '"gpt-5.1-codex-max" = "gpt-5.4"'
-  $content = Upsert-TomlKeyInSection -Content $content -Section 'notice.model_migrations' -Key '"gpt-5.2"' -NewLine '"gpt-5.2" = "gpt-5.4"'
-  $content = Insert-TomlCommentBeforeSection -Content $content -Section 'model_providers.crs' -Comment '# 正常模式：'
-  $content = Insert-TomlCommentBeforeSection -Content $content -Section 'model_providers.crs' -Comment '# sandbox_mode = "workspace-write"'
-  $content = Insert-TomlCommentBeforeSection -Content $content -Section 'model_providers.crs' -Comment '# approval_policy = "on-request"'
-  $content = Insert-TomlCommentBeforeKeyInSection -Content $content -Section 'features' -Key 'tui_app_server' -Comment '# 实际已去除'
-  $content = Insert-TomlCommentBeforeKeyInSection -Content $content -Section 'features' -Key 'apps' -Comment '# 关闭MCP和 工具 / 列表 / 发现/建议'
+if (-not (Test-Path -LiteralPath $authPath)) {
+  if (Confirm-Create $authPath) {
+    New-Item -ItemType File -Path $authPath -Force | Out-Null
+  }
 }
 
-Write-Utf8NoBom -Path $configPath -Content $content
+Backup-IfExists $configPath
+Backup-IfExists $authPath
 
-if (Test-Path -LiteralPath $authPath) {
-  Backup-FileIfExists $authPath
-}
-Write-Utf8NoBom -Path $authPath -Content "{`r`n  `"OPENAI_API_KEY`": null`r`n}`r`n"
+$configToml = @"
+model_provider = "OpenAI"
+model = "gpt-5.5"
+review_model = "gpt-5.4"
+model_reasoning_effort = "xhigh"
+
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+# Restricted mode: replace the two settings above.
+# sandbox_mode = "workspace-write"
+# approval_policy = "on-request"
+
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "$baseUrl"
+requires_openai_auth = true
+"@
+
+$authJson = (@{
+  OPENAI_API_KEY = $openAiKey
+} | ConvertTo-Json -Depth 3)
+
+Set-Content -LiteralPath $configPath -Value $configToml -Encoding UTF8
+Set-Content -LiteralPath $authPath -Value $authJson -Encoding UTF8
 
 try {
-  [Environment]::SetEnvironmentVariable('CRS_OAI_KEY', $crsKey, 'User')
-  $env:CRS_OAI_KEY = $crsKey
+  [Environment]::SetEnvironmentVariable('CRS_OAI_KEY', $null, 'User')
+  Remove-Item Env:CRS_OAI_KEY -ErrorAction SilentlyContinue
 } catch {
-  Write-Host "设置 CRS_OAI_KEY 失败：$($_.Exception.Message)"
-  exit 1
+  Write-Host "Failed to clear legacy CRS_OAI_KEY: $($_.Exception.Message)"
 }
 
-Write-Host "已更新：$configPath"
-Write-Host "已确认：$authPath"
-Write-Host '已设置：CRS_OAI_KEY（用户环境变量，隐藏输入）'
-Write-Host '如需在当前终端立即生效，请重新打开终端。'
-if ($wasRequiresTrue) {
-  Write-Host '提示：requires_openai_auth 原为 true，已改为 false。'
-}
+Write-Host "Updated: $configPath"
+Write-Host "Updated: $authPath"
+Write-Host 'Updated with current CRS 2.0 / OpenAI-compatible config format.'

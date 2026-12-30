@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ================= 脚本操作参数 / Operation switches =================
+# 这些变量对应下面 while 参数解析中的命令行开关，默认 0=关闭，1=开启。
+# 用户可以直接修改默认值，或运行脚本时传入对应 -- 参数临时启用。
+
+# --force-node-reinstall：强制重装 Node.js/npm。
 FORCE_NODE_REINSTALL=0
+# --force-codex-reinstall：强制重装 @openai/codex。
 FORCE_CODEX_REINSTALL=0
+# --remove-system-codex：检测并移除系统级 Codex，避免 PATH 命中旧版本。
 REMOVE_SYSTEM_CODEX=0
+# --skip-crs-config：跳过交互式生成 config.toml/auth.json。
 SKIP_CRS_CONFIG=0
+# --skip-no-proxy：跳过 NO_PROXY/no_proxy 绕过代理配置。
 SKIP_NO_PROXY=0
+# --dry-run：只打印环境摘要，不修改文件、环境变量、PATH 或 npm 包。
 DRY_RUN=0
+# --verbose / --trace：控制日志详细程度；也可通过 CODEX_INSTALL_LOG_LEVEL 设置。
 LOG_LEVEL="${CODEX_INSTALL_LOG_LEVEL:-normal}"
+
 NPM_CONFIG_BACKUPS=()
 NVM_SAFE_STATUS=0
+ASCII_SAFE_PATH_SOURCES=()
 
 contains_non_ascii() {
   local value="${1:-}"
@@ -18,7 +31,16 @@ contains_non_ascii() {
 }
 
 detect_ascii_safe_paths() {
-  contains_non_ascii "${HOME:-}" || contains_non_ascii "${TMPDIR:-}"
+  ASCII_SAFE_PATH_SOURCES=()
+
+  if contains_non_ascii "${HOME:-}"; then
+    ASCII_SAFE_PATH_SOURCES+=("HOME")
+  fi
+  if contains_non_ascii "${TMPDIR:-}"; then
+    ASCII_SAFE_PATH_SOURCES+=("TMPDIR")
+  fi
+
+  [[ "${#ASCII_SAFE_PATH_SOURCES[@]}" -gt 0 ]]
 }
 
 DEFAULT_ASCII_ROOT="/var/tmp/codex-$(id -u 2>/dev/null || printf 'user')"
@@ -165,6 +187,9 @@ print_preflight_summary() {
   log_info "  HOME: ${HOME:-not set}"
   log_info "  TMPDIR: ${TMPDIR:-not set}"
   log_info "  ASCII-safe mode: $USE_ASCII_SAFE_PATHS"
+  if [[ "${#ASCII_SAFE_PATH_SOURCES[@]}" -gt 0 ]]; then
+    log_info "  ASCII-safe trigger: ${ASCII_SAFE_PATH_SOURCES[*]}"
+  fi
   if [[ -n "$CODEX_UNIX_ROOT" ]]; then
     log_info "  ASCII Codex root: $CODEX_UNIX_ROOT"
   fi
@@ -199,7 +224,7 @@ initialize_ascii_safe_environment() {
     return 0
   fi
 
-  log_warn "Detected non-ASCII characters in HOME/TMPDIR. Using an ASCII-only Codex root to avoid Node/npm/Codex path issues."
+  log_warn "Detected non-ASCII characters in: ${ASCII_SAFE_PATH_SOURCES[*]}. Using an ASCII-only Codex root to avoid Node/npm/Codex path issues."
   log_info "ASCII Codex root: $CODEX_UNIX_ROOT"
   mkdir -p "$CODEX_UNIX_ROOT" "$NVM_DIR" "$CODEX_HOME_DIR"
   chmod 700 "$CODEX_UNIX_ROOT" 2>/dev/null || true
@@ -263,6 +288,16 @@ shell_single_quote() {
   printf "'"
   printf '%s' "$1" | sed "s/'/'\\\\''/g"
   printf "'"
+}
+
+escape_json_string() {
+  local value="${1:-}"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\t'/\\t}"
+  printf '%s' "$value"
 }
 
 sanitize_npm_config_for_nvm() {
@@ -972,6 +1007,97 @@ upsert_env_in_file() {
   mv "$tmp" "$file"
 }
 
+upsert_managed_block_in_file() {
+  local file="$1"
+  local start="$2"
+  local end="$3"
+  local content="$4"
+  local tmp line in_block=0 found=0
+
+  [[ -f "$file" ]] || touch "$file"
+
+  tmp="$(mktemp)"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "$start" ]]; then
+      if [[ "$found" -eq 0 ]]; then
+        printf '%s\n' "$content" >> "$tmp"
+        found=1
+      fi
+      in_block=1
+      continue
+    fi
+
+    if [[ "$in_block" -eq 1 ]]; then
+      if [[ "$line" == "$end" ]]; then
+        in_block=0
+      fi
+      continue
+    fi
+
+    printf '%s\n' "$line" >> "$tmp"
+  done < "$file"
+
+  if [[ "$found" -eq 0 ]]; then
+    printf '\n%s\n' "$content" >> "$tmp"
+  fi
+
+  mv "$tmp" "$file"
+}
+
+build_nvm_shell_block() {
+  local shell_name="$1"
+  local quoted_nvm_dir
+  quoted_nvm_dir="$(shell_single_quote "$NVM_DIR")"
+
+  printf '%s\n' '# >>> codex nvm >>>'
+  printf 'export NVM_DIR=%s\n' "$quoted_nvm_dir"
+  printf '%s\n' '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"'
+  if [[ "$shell_name" == "bash" ]]; then
+    printf '%s\n' '[ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"'
+  fi
+  printf '%s\n' '# <<< codex nvm <<<'
+}
+
+persist_nvm_shell_init() {
+  # nvm's installer normally handles ~/.nvm. A non-default NVM_DIR needs an
+  # explicit, managed shell block so Node.js and Codex resolve in new terminals.
+  [[ "$NVM_DIR" != "$HOME/.nvm" ]] || return 0
+
+  local rc_file shell_name block
+  for rc_file in "$HOME/.bashrc" "$HOME/.zshrc"; do
+    if [[ "$rc_file" == */.bashrc ]]; then
+      shell_name="bash"
+    else
+      shell_name="zsh"
+    fi
+
+    block="$(build_nvm_shell_block "$shell_name")"
+    upsert_managed_block_in_file "$rc_file" '# >>> codex nvm >>>' '# <<< codex nvm <<<' "$block"
+    log_info "Persisted nvm initialization in: $rc_file"
+  done
+}
+
+verify_fresh_nvm_shell() {
+  local resolved
+  if ! resolved="$(
+    NVM_DIR="$NVM_DIR" bash --noprofile --norc -c '
+      [ -s "$NVM_DIR/nvm.sh" ] || exit 1
+      . "$NVM_DIR/nvm.sh"
+      command -v codex
+    ' 2>/dev/null
+  )"; then
+    log_warn "Fresh nvm shell could not load Codex from: $NVM_DIR"
+    log_warn "Run: export NVM_DIR=$(shell_single_quote "$NVM_DIR"); . \"\$NVM_DIR/nvm.sh\""
+    return 0
+  fi
+
+  if path_under "$resolved" "$NVM_DIR" && [[ -x "$resolved" ]]; then
+    log_ok "Fresh nvm shell resolves Codex: $resolved"
+  else
+    log_warn "Fresh nvm shell resolved Codex outside the managed nvm directory: ${resolved:-not found}"
+  fi
+}
+
 remove_env_from_file() {
   local file="$1"
   local key="$2"
@@ -1082,17 +1208,19 @@ resolve_crs_base_url() {
 
 configure_crs() {
   local clean_existing="${1:-0}"
-  local codex_dir config_path auth_path base_url_input base_url crs_key
+  local codex_dir config_path auth_path base_url_input base_url openai_key escaped_openai_key
+  local legacy_ascii_root legacy_ascii_codex_home
   codex_dir="$CODEX_HOME_DIR"
   config_path="$codex_dir/config.toml"
   auth_path="$codex_dir/auth.json"
 
   log_info "Starting CRS configuration..."
-  base_url_input="$(read_required 'Enter CRS base_url (must expose /responses, example: http://x.x.x.x:10086/openai): ')"
-  crs_key="$(read_secret_required 'Enter CRS_OAI_KEY (hidden input): ')"
+  base_url_input="$(read_required 'Enter CRS 2.0 base_url (must expose /responses, example: https://your-crs-host:8443): ')"
+  openai_key="$(read_secret_required 'Enter OPENAI_API_KEY / CRS 2.0 token (hidden input): ')"
   base_url="$(resolve_crs_base_url "$base_url_input")"
   local base_url_toml
   base_url_toml="$(toml_escape "$base_url")"
+  escaped_openai_key="$(escape_json_string "$openai_key")"
 
   mkdir -p "$codex_dir"
   if [[ "$clean_existing" -eq 1 ]]; then
@@ -1106,64 +1234,46 @@ configure_crs() {
   [[ -n "$backup_path" ]] && backup_paths+=("$backup_path")
 
   cat > "$config_path" <<CFG
-model_provider = "crs"
-model = "gpt-5.4"
+model_provider = "OpenAI"
+model = "gpt-5.5"
 review_model = "gpt-5.4"
 model_reasoning_effort = "xhigh"
-disable_response_storage = true
-network_access = "enabled"
-preferred_auth_method = "apikey"
 
 sandbox_mode = "danger-full-access"
 approval_policy = "never"
-# Normal mode:
+# Restricted mode: replace the two settings above.
 # sandbox_mode = "workspace-write"
 # approval_policy = "on-request"
 
-[model_providers.crs]
-name = "crs"
+[model_providers.OpenAI]
+name = "OpenAI"
 base_url = "$base_url_toml"
-wire_api = "responses"
-requires_openai_auth = false
-env_key = "CRS_OAI_KEY"
-
-[features]
-# 实际已去除
-tui_app_server = false
-# 关闭MCP和 工具 / 列表 / 发现/建议
-apps = false
-
-[notice.model_migrations]
-"gpt-5.1-codex-max" = "gpt-5.4"
-"gpt-5.2" = "gpt-5.4"
+requires_openai_auth = true
 CFG
 
-  cat > "$auth_path" <<'AUTH'
-{
-  "OPENAI_API_KEY": null
-}
-AUTH
+  printf '{\n  "OPENAI_API_KEY": "%s"\n}\n' "$escaped_openai_key" > "$auth_path"
 
-  export CRS_OAI_KEY="$crs_key"
   export CODEX_HOME="$codex_dir"
-
-  # Persist in common shells.
-  upsert_env_in_file "$HOME/.bashrc" "CRS_OAI_KEY" "$crs_key"
-  upsert_env_in_file "$HOME/.zshrc" "CRS_OAI_KEY" "$crs_key"
 
   # Persist CODEX_HOME in shell rc only when non-standard (not ~/.codex).
   if [[ "$codex_dir" != "$HOME/.codex" ]]; then
     upsert_env_in_file "$HOME/.bashrc" "CODEX_HOME" "$codex_dir"
     upsert_env_in_file "$HOME/.zshrc" "CODEX_HOME" "$codex_dir"
+  else
+    # When a prior run incorrectly selected the default ASCII-safe root, remove
+    # only that installer's stale export so the standard ~/.codex path wins.
+    legacy_ascii_root="${CODEX_UNIX_ASCII_ROOT:-$DEFAULT_ASCII_ROOT}"
+    legacy_ascii_codex_home="${legacy_ascii_root%/}/.codex"
+    remove_env_from_file "$HOME/.bashrc" "CODEX_HOME" "$legacy_ascii_codex_home"
+    remove_env_from_file "$HOME/.zshrc" "CODEX_HOME" "$legacy_ascii_codex_home"
   fi
+  remove_env_from_file "$HOME/.bashrc" "CRS_OAI_KEY"
+  remove_env_from_file "$HOME/.zshrc" "CRS_OAI_KEY"
+  unset CRS_OAI_KEY || true
 
   log_ok "Wrote: $config_path"
   log_ok "Wrote: $auth_path"
-  if [[ "$codex_dir" != "$HOME/.codex" ]]; then
-    log_ok "Persisted CRS_OAI_KEY and CODEX_HOME in ~/.bashrc and ~/.zshrc"
-  else
-    log_ok "Persisted CRS_OAI_KEY in ~/.bashrc and ~/.zshrc"
-  fi
+  log_ok "Persisted CODEX_HOME and auth.json for CRS 2.0 / OpenAI-compatible mode"
 
   remove_crs_backups_after_success "${backup_paths[@]}"
 }
@@ -1215,6 +1325,8 @@ main() {
   remove_env_from_file "$HOME/.bashrc" "NPM_CONFIG_CACHE"
   remove_env_from_file "$HOME/.zshrc" "NPM_CONFIG_PREFIX"
   remove_env_from_file "$HOME/.zshrc" "NPM_CONFIG_CACHE"
+  persist_nvm_shell_init
+  verify_fresh_nvm_shell
 
   if [[ "$SKIP_CRS_CONFIG" -eq 0 ]]; then
     configure_crs "$clean_existing_config"
@@ -1228,7 +1340,11 @@ main() {
 
   printf '\n'
   log_ok "Done."
-  log_info "If environment variables are not visible in current shell, run: source ~/.bashrc"
+  if [[ "$NVM_DIR" != "$HOME/.nvm" ]]; then
+    log_info "Open a new terminal, or run: source ~/.bashrc"
+  else
+    log_info "If environment variables are not visible in current shell, run: source ~/.bashrc"
+  fi
 }
 
 main "$@"

@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ================= 脚本操作参数 / Operation switches =================
+# 这些变量对应下面 while 参数解析中的命令行开关，默认 0=关闭，1=开启。
+# 用户可以直接修改默认值，或运行脚本时传入对应 -- 参数临时启用。
+
+# --force-node-reinstall：强制重装 Node.js/npm。
 FORCE_NODE_REINSTALL=0
+# --force-codex-reinstall：强制重装 @openai/codex。
 FORCE_CODEX_REINSTALL=0
+# --remove-system-codex：检测并移除系统级 Codex，避免 PATH 命中旧版本。
 REMOVE_SYSTEM_CODEX=0
+# --skip-crs-config：跳过交互式生成 config.toml/auth.json。
 SKIP_CRS_CONFIG=0
+# --skip-no-proxy：跳过 NO_PROXY/no_proxy 绕过代理配置。
 SKIP_NO_PROXY=0
+# --dry-run：只输出环境摘要和计划动作，不安装、不写配置或环境。
 DRY_RUN=0
+# --verbose / --trace：控制日志详细程度；也可通过 CODEX_INSTALL_LOG_LEVEL 设置。
 LOG_LEVEL="${CODEX_INSTALL_LOG_LEVEL:-normal}"
-ACTIVE_NODE_BIN=""
-NPM_CONFIG_BACKUPS=("")
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -55,7 +64,7 @@ Options:
   --remove-system-codex    Explicitly remove system-level @openai/codex if detected
   --skip-crs-config        Skip interactive CRS config generation
   --skip-no-proxy          Skip NO_PROXY/no_proxy bypass setup
-  --dry-run                Print preflight environment summary and exit without changes
+  --dry-run                Print environment summary and planned actions only
   --verbose                Print detailed diagnostic logs
   --trace                  Print trace-level diagnostic logs
   -h, --help               Show this help
@@ -80,12 +89,12 @@ else
   log_warn() { printf '[WARN] %s\n' "$*"; }
   log_ok() { printf '[OK] %s\n' "$*"; }
   log_debug() {
-    case "$LOG_LEVEL" in
+    case "${CODEX_LOG_LEVEL:-${LOG_LEVEL:-normal}}" in
       verbose|trace) printf '[DEBUG] %s\n' "$*" ;;
     esac
   }
   log_trace() {
-    case "$LOG_LEVEL" in
+    case "${CODEX_LOG_LEVEL:-${LOG_LEVEL:-normal}}" in
       trace) printf '[TRACE] %s\n' "$*" ;;
     esac
   }
@@ -95,34 +104,36 @@ codex_log_init "$LOG_LEVEL"
 
 cmd_exists() { command -v "$1" >/dev/null 2>&1; }
 
-env_state() {
-  local name="$1"
-  if [[ -n "${!name:-}" ]]; then
-    printf 'set'
+verify_download_sha256() {
+  local version="$1"
+  local file_name="$2"
+  local file_path="$3"
+  local sums_url expected actual
+
+  sums_url="https://nodejs.org/dist/${version}/SHASUMS256.txt"
+  log_info "Downloading checksum manifest: $sums_url"
+  expected="$(
+    curl -fsSL "$sums_url" |
+      awk -v f="$file_name" '$2 == f { print $1; found=1 } END { if (!found) exit 1 }'
+  )"
+
+  if cmd_exists shasum; then
+    actual="$(shasum -a 256 "$file_path" | awk '{print $1}')"
+  elif cmd_exists sha256sum; then
+    actual="$(sha256sum "$file_path" | awk '{print $1}')"
   else
-    printf 'not set'
-  fi
-}
-
-command_path_or_none() {
-  command -v "$1" 2>/dev/null || printf 'not found'
-}
-
-command_version_or_none() {
-  local name="$1"
-  if ! cmd_exists "$name"; then
-    printf 'not available'
-    return 0
+    echo "[ERROR] shasum or sha256sum is required to verify the Node.js download." >&2
+    exit 1
   fi
 
-  case "$name" in
-    node|npm|codex)
-      "$name" --version 2>/dev/null | head -n 1 || printf 'not available'
-      ;;
-    *)
-      "$name" --version 2>/dev/null | head -n 1 || printf 'not available'
-      ;;
-  esac
+  actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+  expected="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "[ERROR] SHA256 verification failed for $file_name. Expected $expected, got $actual" >&2
+    exit 1
+  fi
+
+  log_ok "SHA256 verified: $actual"
 }
 
 contains_non_ascii() {
@@ -156,35 +167,8 @@ backup_if_exists() {
     ts="$(date +%Y%m%d-%H%M%S)"
     local bkp="${p}.bak.${ts}"
     cp -f "$p" "$bkp"
-    log_info "Backed up existing file: $bkp" >&2
-    printf '%s\n' "$bkp"
+    log_info "Backed up: $bkp"
   fi
-}
-
-remove_crs_backups_after_success() {
-  local bkp
-  for bkp in "$@"; do
-    if [[ -n "$bkp" && -e "$bkp" ]]; then
-      if rm -f "$bkp"; then
-        log_info "Removed successful-write backup: $bkp"
-      else
-        log_warn "Failed to remove successful-write backup: $bkp"
-      fi
-    fi
-  done
-}
-
-remove_npm_config_backups_after_success() {
-  local bkp
-  for bkp in "${NPM_CONFIG_BACKUPS[@]}"; do
-    if [[ -n "$bkp" && -e "$bkp" ]]; then
-      if rm -f "$bkp"; then
-        log_info "Removed successful npm config backup: $bkp"
-      else
-        log_warn "Failed to remove successful npm config backup: $bkp"
-      fi
-    fi
-  done
 }
 
 toml_escape() {
@@ -197,139 +181,10 @@ shell_single_quote() {
   printf "'"
 }
 
-detect_login_shell() {
-  local detected=""
-  if cmd_exists dscl; then
-    detected="$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null | awk '{print $2}' | head -n 1 || true)"
-  fi
-  if [[ -z "$detected" ]]; then
-    detected="${SHELL:-}"
-  fi
-  if [[ -z "$detected" ]]; then
-    detected="/bin/zsh"
-  fi
-  printf '%s\n' "$detected"
-}
-
-profile_shell_kind_from_path() {
-  local shell_path="$1"
-  case "$(basename "$shell_path")" in
-    bash)
-      printf 'bash\n'
-      ;;
-    *)
-      printf 'zsh\n'
-      ;;
-  esac
-}
-
-profile_shell_kind() {
-  profile_shell_kind_from_path "$(detect_login_shell)"
-}
-
-profile_files_label() {
-  case "$(profile_shell_kind)" in
-    bash)
-      printf 'bash profile files'
-      ;;
-    *)
-      printf 'zsh profile files'
-      ;;
-  esac
-}
-
-profile_source_hint() {
-  case "$(profile_shell_kind)" in
-    bash)
-      printf 'source ~/.bash_profile or source ~/.bashrc'
-      ;;
-    *)
-      printf 'source ~/.zprofile or source ~/.zshrc'
-      ;;
-  esac
-}
-
-profile_files_for_persist() {
-  case "$(profile_shell_kind)" in
-    bash)
-      printf '%s\n' "$HOME/.bash_profile" "$HOME/.bashrc"
-      ;;
-    *)
-      printf '%s\n' "$HOME/.zprofile" "$HOME/.zshrc"
-      ;;
-  esac
-}
-
-sanitize_legacy_npm_config() {
-  local changed=0
-  local npmrc="$HOME/.npmrc"
-
-  for name in PREFIX NPM_CONFIG_PREFIX npm_config_prefix NPM_CONFIG_GLOBALCONFIG npm_config_globalconfig NPM_CONFIG_CACHE npm_config_cache; do
-    if [[ -n "${!name:-}" ]]; then
-      unset "$name"
-      changed=1
-    fi
-  done
-
-  if [[ -f "$npmrc" ]] && grep -qiE '^[[:space:]]*(prefix|globalconfig|cache)[[:space:]]*=' "$npmrc"; then
-    local backup_path tmp
-    tmp="$(mktemp)"
-    awk \
-      -v legacy_prefix_global="$LEGACY_NPM_PREFIX_GLOBAL" \
-      -v legacy_prefix_local="$LEGACY_NPM_PREFIX_LOCAL" \
-      -v legacy_ascii_prefix="$LEGACY_ASCII_NPM_PREFIX" \
-      -v legacy_cache="$LEGACY_NPM_CACHE" \
-      -v legacy_ascii_cache="$LEGACY_ASCII_NPM_CACHE" '
-      {
-        trimmed = $0
-        sub(/^[[:space:]]+/, "", trimmed)
-        if (tolower(trimmed) ~ /^(prefix|globalconfig|cache)[[:space:]]*=/) {
-          key = tolower(trimmed)
-          sub(/[[:space:]]*=.*/, "", key)
-
-          value = trimmed
-          sub(/^[^=]*=/, "", value)
-          gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-          gsub(/^"|"$/, "", value)
-          gsub(/^'\''|'\''$/, "", value)
-
-          if ((key == "prefix" || key == "globalconfig") &&
-              (value == legacy_prefix_global ||
-               (legacy_prefix_local != "" && value == legacy_prefix_local) ||
-               (legacy_ascii_prefix != "" && value == legacy_ascii_prefix) ||
-               value == legacy_prefix_global "/etc/npmrc" ||
-               (legacy_prefix_local != "" && value == legacy_prefix_local "/etc/npmrc") ||
-               (legacy_ascii_prefix != "" && value == legacy_ascii_prefix "/etc/npmrc"))) {
-            next
-          }
-          if (key == "cache" &&
-              (value == legacy_cache ||
-               (legacy_ascii_cache != "" && value == legacy_ascii_cache))) {
-            next
-          }
-        }
-        print
-      }
-    ' "$npmrc" > "$tmp"
-    if cmp -s "$npmrc" "$tmp"; then
-      rm -f "$tmp"
-    else
-      backup_path="$(backup_if_exists "$npmrc")"
-      [[ -n "$backup_path" ]] && NPM_CONFIG_BACKUPS+=("$backup_path")
-      mv "$tmp" "$npmrc"
-      log_warn "Removed legacy installer npm prefix/globalconfig/cache entries from ~/.npmrc."
-      changed=1
-    fi
-  fi
-
-  if [[ "$changed" -eq 1 ]]; then
-    log_info "Sanitized legacy npm environment/config settings before configuring the user npm prefix."
-  fi
-
-  return 0
-}
-
 test_preexisting_node_npm() {
+  if [[ -x "$NODE_ROOT/current/bin/node" ]] && [[ -x "$NODE_ROOT/current/bin/npm" ]]; then
+    return 0
+  fi
   cmd_exists node && cmd_exists npm
 }
 
@@ -344,8 +199,10 @@ test_preexisting_codex() {
 
   if test_preexisting_node_npm; then
     local npm_cmd prefix npm_bin
-    npm_cmd="$(command -v npm 2>/dev/null || true)"
-    [[ -n "$npm_cmd" ]] || return 1
+    npm_cmd="npm"
+    if [[ -x "$NODE_ROOT/current/bin/npm" ]]; then
+      npm_cmd="$NODE_ROOT/current/bin/npm"
+    fi
 
     prefix="$("$npm_cmd" config get prefix 2>/dev/null || true)"
     npm_bin="${prefix%/}/bin"
@@ -420,23 +277,57 @@ if detect_ascii_safe_paths; then
   USE_ASCII_SAFE_PATHS=1
 fi
 
+validate_ascii_safe_root() {
+  local candidate="${1:-}"
+  local leaf
+
+  if [[ "$candidate" != "/" ]]; then
+    candidate="${candidate%/}"
+  fi
+  if [[ -z "$candidate" || "$candidate" == "/" || "$candidate" != /Users/Shared/* ]]; then
+    return 1
+  fi
+  if contains_non_ascii "$candidate"; then
+    return 1
+  fi
+
+  leaf="${candidate#/Users/Shared/}"
+  [[ "$leaf" =~ ^Codex-[A-Za-z0-9._-]+$ ]] || return 1
+
+  if [[ -e "$candidate" || -L "$candidate" ]]; then
+    [[ -d "$candidate" && ! -L "$candidate" && -O "$candidate" ]] || return 1
+  fi
+}
+
+resolve_ascii_safe_root() {
+  local candidate="${CODEX_UNIX_ASCII_ROOT:-$DEFAULT_ASCII_ROOT}"
+  if [[ "$candidate" != "/" ]]; then
+    candidate="${candidate%/}"
+  fi
+
+  if ! validate_ascii_safe_root "$candidate"; then
+    echo "[ERROR] CODEX_UNIX_ASCII_ROOT must be an ASCII-only /Users/Shared/Codex-<name> directory: $candidate" >&2
+    exit 1
+  fi
+  printf '%s\n' "$candidate"
+}
+
 if [[ "$USE_ASCII_SAFE_PATHS" -eq 1 ]]; then
-  CODEX_UNIX_ROOT="${CODEX_UNIX_ASCII_ROOT:-$DEFAULT_ASCII_ROOT}"
-  CODEX_UNIX_ROOT="${CODEX_UNIX_ROOT%/}"
+  CODEX_UNIX_ROOT="$(resolve_ascii_safe_root)"
+  NODE_ROOT="$CODEX_UNIX_ROOT/node"
   NPM_PREFIX="$CODEX_UNIX_ROOT/npm"
   NPM_CACHE="$CODEX_UNIX_ROOT/npm-cache"
   CODEX_HOME_DIR="$CODEX_UNIX_ROOT/.codex"
 else
   CODEX_UNIX_ROOT=""
+  NODE_ROOT=""
   NPM_PREFIX="$HOME/.local"
   NPM_CACHE="$HOME/.npm-cache"
   CODEX_HOME_DIR="$HOME/.codex"
 fi
-LEGACY_NPM_PREFIX_GLOBAL="$HOME/.npm-global"
-LEGACY_NPM_PREFIX_LOCAL=""
-LEGACY_ASCII_NPM_PREFIX="${CODEX_UNIX_ROOT:+$CODEX_UNIX_ROOT/npm}"
-LEGACY_NPM_CACHE="$HOME/.npm-cache"
-LEGACY_ASCII_NPM_CACHE="${CODEX_UNIX_ROOT:+$CODEX_UNIX_ROOT/npm-cache}"
+
+NODE24_PREFIX=""
+NODE24_BIN=""
 
 is_default_codex_home() {
   [[ "$CODEX_HOME_DIR" == "$HOME/.codex" ]]
@@ -450,145 +341,44 @@ initialize_ascii_safe_environment() {
 
   log_warn "Detected non-ASCII characters in HOME/TMPDIR. Using an ASCII-only Codex root to avoid Node/npm/Codex path issues."
   log_info "ASCII Codex root: $CODEX_UNIX_ROOT"
-  mkdir -p "$CODEX_UNIX_ROOT" "$NPM_PREFIX" "$NPM_CACHE" "$CODEX_HOME_DIR"
-  chmod 700 "$CODEX_UNIX_ROOT" 2>/dev/null || true
+  local root_existed=0
+  if [[ -d "$CODEX_UNIX_ROOT" ]]; then
+    root_existed=1
+  fi
+  mkdir -p "$CODEX_UNIX_ROOT" "$NODE_ROOT" "$NPM_PREFIX" "$NPM_CACHE" "$CODEX_HOME_DIR"
+  if [[ "$root_existed" -eq 0 ]]; then
+    chmod 700 "$CODEX_UNIX_ROOT" 2>/dev/null || true
+  else
+    log_info "Using existing validated ASCII Codex root; preserving its permissions."
+  fi
+  export NPM_CONFIG_PREFIX="$NPM_PREFIX"
+  export NPM_CONFIG_CACHE="$NPM_CACHE"
   export CODEX_HOME="$CODEX_HOME_DIR"
 }
 
-print_preflight_summary() {
-  local npm_prefix npm_cache brew_path
-  npm_prefix="$(npm config get prefix 2>/dev/null || true)"
-  npm_cache="$(npm config get cache 2>/dev/null || true)"
-  brew_path="$(command -v brew 2>/dev/null || true)"
-
-  log_info "Preflight environment summary:"
-  log_info "  Platform: $(uname -s) $(uname -m)"
-  log_info "  User: $(id -un 2>/dev/null || printf 'unknown') (uid=$(id -u 2>/dev/null || printf 'unknown'))"
-  log_info "  HOME: ${HOME:-not set}"
-  log_info "  TMPDIR: ${TMPDIR:-not set}"
-  log_info "  ASCII-safe mode: $USE_ASCII_SAFE_PATHS"
-  if [[ -n "$CODEX_UNIX_ROOT" ]]; then
-    log_info "  ASCII Codex root: $CODEX_UNIX_ROOT"
+configure_node24_runtime() {
+  if ! NODE24_PREFIX="$(brew --prefix node@24 2>/dev/null)"; then
+    echo "[ERROR] Homebrew node@24 prefix could not be resolved." >&2
+    exit 1
   fi
-  log_info "  CODEX_HOME target: $CODEX_HOME_DIR"
-  log_info "  user npm prefix target: $NPM_PREFIX"
-  log_debug "user npm cache target: $NPM_CACHE"
-  log_info "  Homebrew: ${brew_path:-not found}"
-  log_info "  node: $(command_path_or_none node) ($(command_version_or_none node))"
-  log_info "  npm: $(command_path_or_none npm) ($(command_version_or_none npm))"
-  log_info "  codex: $(command_path_or_none codex) ($(command_version_or_none codex))"
-  log_info "  npm prefix: ${npm_prefix:-not available}"
-  log_info "  login shell: $(detect_login_shell)"
-  log_info "  shell profile target: $(profile_files_label)"
-  log_debug "npm cache: ${npm_cache:-not available}"
-  log_debug "Options: force_node=$FORCE_NODE_REINSTALL force_codex=$FORCE_CODEX_REINSTALL remove_system=$REMOVE_SYSTEM_CODEX skip_crs=$SKIP_CRS_CONFIG skip_no_proxy=$SKIP_NO_PROXY dry_run=$DRY_RUN log_level=$LOG_LEVEL"
-  log_debug "Proxy env: HTTP_PROXY=$(env_state HTTP_PROXY), HTTPS_PROXY=$(env_state HTTPS_PROXY), ALL_PROXY=$(env_state ALL_PROXY), NO_PROXY=$(env_state NO_PROXY), no_proxy=$(env_state no_proxy)"
-  log_trace "PATH: ${PATH:-not set}"
-}
-
-remove_profile_block() {
-  local block_start="$1"
-  local block_end="$2"
-  local tmp rc_file
-  while IFS= read -r rc_file; do
-    [[ -f "$rc_file" ]] || continue
-    tmp="$(mktemp)"
-
-    awk -v start="$block_start" -v end="$block_end" '
-      index($0, start) { inblock=1; next }
-      index($0, end)   { inblock=0; next }
-      !inblock { print }
-    ' "$rc_file" > "$tmp"
-
-    if cmp -s "$rc_file" "$tmp"; then
-      rm -f "$tmp"
-    else
-      mv "$tmp" "$rc_file"
-      log_info "Removed obsolete profile block from: $rc_file"
-    fi
-  done < <(profile_files_for_persist)
-}
-
-cleanup_obsolete_path_blocks() {
-  remove_profile_block "# >>> codex user paths >>>" "# <<< codex user paths <<<"
-  remove_profile_block "# >>> codex homebrew node path >>>" "# <<< codex homebrew node path <<<"
-}
-
-ensure_user_npm_path_profile() {
-  local npm_bin="${NPM_PREFIX%/}/bin"
-  local block_start="# >>> codex user npm path >>>"
-  local block_end="# <<< codex user npm path <<<"
-  local quoted_npm_bin quoted_node_bin
-  quoted_npm_bin="$(shell_single_quote "$npm_bin")"
-  quoted_node_bin=""
-  if [[ -n "$ACTIVE_NODE_BIN" && -d "$ACTIVE_NODE_BIN" ]]; then
-    quoted_node_bin="$(shell_single_quote "$ACTIVE_NODE_BIN")"
+  NODE24_PREFIX="${NODE24_PREFIX%/}"
+  NODE24_BIN="$NODE24_PREFIX/bin"
+  if [[ ! -x "$NODE24_BIN/node" || ! -x "$NODE24_BIN/npm" ]]; then
+    echo "[ERROR] Homebrew node@24 is incomplete: $NODE24_PREFIX" >&2
+    exit 1
   fi
 
-  mkdir -p "$npm_bin"
-
-  while IFS= read -r rc_file; do
-    local tmp
-    touch "$rc_file"
-    tmp="$(mktemp)"
-
-    awk -v start="$block_start" -v end="$block_end" '
-      index($0, start) { inblock=1; next }
-      index($0, end)   { inblock=0; next }
-      !inblock { print }
-    ' "$rc_file" > "$tmp"
-
-    cat >> "$tmp" <<EOF
-
-$block_start
-_codex_npm_bin=$quoted_npm_bin
-PATH=":\$PATH:"
-PATH="\${PATH//:\$_codex_npm_bin:/:}"
-PATH="\${PATH#:}"
-PATH="\${PATH%:}"
-if [[ -n "\$PATH" ]]; then
-  export PATH="\$_codex_npm_bin:\$PATH"
-else
-  export PATH="\$_codex_npm_bin"
-fi
-unset _codex_npm_bin
-EOF
-
-    if [[ -n "$quoted_node_bin" ]]; then
-      cat >> "$tmp" <<EOF
-_codex_node_bin=$quoted_node_bin
-PATH=":\$PATH:"
-PATH="\${PATH//:\$_codex_node_bin:/:}"
-PATH="\${PATH#:}"
-PATH="\${PATH%:}"
-if [[ -n "\$PATH" ]]; then
-  export PATH="\$_codex_node_bin:\$PATH"
-else
-  export PATH="\$_codex_node_bin"
-fi
-unset _codex_node_bin
-EOF
-    fi
-
-    cat >> "$tmp" <<EOF
-$block_end
-EOF
-
-    mv "$tmp" "$rc_file"
-  done < <(profile_files_for_persist)
-
-  if [[ -n "$ACTIVE_NODE_BIN" && -d "$ACTIVE_NODE_BIN" ]]; then
-    export PATH="$ACTIVE_NODE_BIN:$PATH"
+  NODE_ROOT="$NODE24_PREFIX"
+  if [[ "$USE_ASCII_SAFE_PATHS" -eq 0 ]]; then
+    NPM_PREFIX="$NODE24_PREFIX"
   fi
-  export PATH="$npm_bin:$PATH"
-  hash -r
-  log_ok "Persisted Codex user npm PATH in $(profile_files_label): $npm_bin"
+  export PATH="$NODE24_BIN:$PATH"
 }
 
 install_brew_and_node() {
-  local node_prefix
   log_info "Installing Node.js via Homebrew (user-space, no sudo)..."
 
+  # Install Homebrew if not present
   if ! cmd_exists brew; then
     log_info "Installing Homebrew..."
     if ! cmd_exists curl; then
@@ -597,6 +387,7 @@ install_brew_and_node() {
     fi
     /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/null
 
+    # Add Homebrew to PATH for current session
     if [[ -x /opt/homebrew/bin/brew ]]; then
       eval "$(/opt/homebrew/bin/brew shellenv)"
     elif [[ -x /usr/local/bin/brew ]]; then
@@ -612,45 +403,21 @@ install_brew_and_node() {
     log_info "Homebrew already installed."
   fi
 
-  log_info "Installing Node.js LTS via Homebrew..."
-  if ! brew install node; then
-    echo "[ERROR] Homebrew failed to install Node.js." >&2
-    exit 1
-  fi
+  # node@24 is keg-only; configure_node24_runtime puts it first for this process.
+  log_info "Installing Node.js node@24 via Homebrew..."
+  brew install node@24
+  configure_node24_runtime
 
-  node_prefix="$(brew --prefix node 2>/dev/null || true)"
-  if [[ -n "$node_prefix" && -d "$node_prefix/bin" ]]; then
-    ACTIVE_NODE_BIN="$node_prefix/bin"
-    export PATH="$ACTIVE_NODE_BIN:$PATH"
-  fi
-  hash -r
-
-  if ! cmd_exists node || ! cmd_exists npm; then
-    echo "[ERROR] Node.js/npm are not available after Homebrew install." >&2
-    exit 1
-  fi
-
-  log_ok "Node.js: $(node -v)"
-  log_ok "npm: $(npm -v)"
-}
-
-is_supported_node_version() {
-  local major
-  major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
-  [[ "$major" =~ ^[0-9]+$ ]] || return 1
-  [[ "$major" -ge 20 ]]
+  log_ok "Node.js: $($NODE24_BIN/node -v)"
+  log_ok "npm: $($NODE24_BIN/npm -v)"
 }
 
 ensure_node_npm() {
-  if cmd_exists node && cmd_exists npm && [[ "$FORCE_NODE_REINSTALL" -eq 0 ]]; then
-    if ! is_supported_node_version; then
-      log_warn "Existing Node.js is too old for Codex CLI: $(node -v 2>/dev/null || printf 'unknown'). Installing a newer Node.js via Homebrew."
-      install_brew_and_node
-      return 0
-    fi
-    log_info "Node.js and npm already installed."
-    log_ok "Node.js: $(node -v)"
-    log_ok "npm: $(npm -v)"
+  if cmd_exists brew && brew list --versions node@24 >/dev/null 2>&1 && [[ "$FORCE_NODE_REINSTALL" -eq 0 ]]; then
+    configure_node24_runtime
+    log_info "Homebrew node@24 already installed."
+    log_ok "Node.js: $($NODE24_BIN/node -v)"
+    log_ok "npm: $($NODE24_BIN/npm -v)"
     return 0
   fi
 
@@ -859,42 +626,15 @@ warn_system_codex() {
   for prefix in "${SYSTEM_CODEX_PREFIXES[@]}"; do
     log_warn "Detected system-level Codex CLI: $prefix"
   done
-  log_warn "Leaving system-level Codex untouched. This installer installs Codex under the user npm prefix."
+  log_warn "Leaving system-level Codex untouched. This installer puts the user npm bin directory first in PATH."
   log_warn "If you explicitly want to remove system-level Codex, rerun with --remove-system-codex."
-}
-
-ensure_npm_user_prefix() {
-  mkdir -p "$NPM_PREFIX"
-
-  if ! npm config set prefix "$NPM_PREFIX" >/dev/null; then
-    echo "[ERROR] Failed to set npm user prefix: $NPM_PREFIX" >&2
-    exit 1
-  fi
-
-  if [[ "$USE_ASCII_SAFE_PATHS" -eq 1 ]]; then
-    mkdir -p "$NPM_CACHE"
-    if ! npm config set cache "$NPM_CACHE" >/dev/null; then
-      echo "[ERROR] Failed to set npm cache: $NPM_CACHE" >&2
-      exit 1
-    fi
-  fi
-
-  ensure_user_npm_path_profile
-  log_ok "npm global prefix: $(npm config get prefix)"
-  log_debug "npm cache: $(npm config get cache 2>/dev/null || true)"
 }
 
 ensure_codex() {
   local npm_bin="$NPM_PREFIX/bin"
 
-  if [[ ! -w "$NPM_PREFIX" ]]; then
-    echo "[ERROR] User npm prefix is not writable: $NPM_PREFIX" >&2
-    echo "[ERROR] Fix permissions or set CODEX_UNIX_ASCII_ROOT to a writable directory; do not use sudo for Codex." >&2
-    exit 1
-  fi
-
   if [[ "$FORCE_CODEX_REINSTALL" -eq 1 ]]; then
-    log_info "Force reinstall enabled: removing existing Codex CLI from user prefix..."
+    log_info "Force reinstall enabled: removing existing Codex CLI in user prefix..."
     npm uninstall -g --prefix "$NPM_PREFIX" @openai/codex >/dev/null 2>&1 || true
   else
     if [[ -x "$npm_bin/codex" ]]; then
@@ -906,7 +646,7 @@ ensure_codex() {
     fi
   fi
 
-  log_info "Installing Codex CLI to user npm prefix ($NPM_PREFIX)..."
+  log_info "Installing Codex CLI (user npm prefix)..."
   npm install -g --prefix "$NPM_PREFIX" @openai/codex
 
   if [[ -x "$npm_bin/codex" ]]; then
@@ -925,7 +665,7 @@ ensure_codex() {
       log_warn "Open a new terminal or ensure PATH has $npm_bin first."
     fi
   else
-    log_warn "codex is not in PATH yet. Open a new terminal or run: $(profile_source_hint)"
+    log_warn "codex is not in PATH yet. Open a new terminal or run: source ~/.zshrc"
   fi
 }
 
@@ -995,15 +735,124 @@ remove_env_from_file() {
   fi
 }
 
+escape_json_string() {
+  local value="${1:-}"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\t'/\\t}"
+  printf '%s' "$value"
+}
+
 cleanup_obsolete_profile_env() {
-  local rc_file
-  while IFS= read -r rc_file; do
+  for rc_file in "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.bash_profile" "$HOME/.bashrc"; do
     remove_env_from_file "$rc_file" "NPM_CONFIG_PREFIX"
     remove_env_from_file "$rc_file" "NPM_CONFIG_CACHE"
     if is_default_codex_home; then
       remove_env_from_file "$rc_file" "CODEX_HOME" "$HOME/.codex"
+      remove_managed_ascii_codex_home_from_file "$rc_file"
     fi
-  done < <(profile_files_for_persist)
+  done
+}
+
+remove_managed_ascii_codex_home_from_file() {
+  local file="$1"
+  local tmp
+  [[ -f "$file" ]] || return 0
+  grep -qE '^[[:space:]]*export[[:space:]]+CODEX_HOME=' "$file" || return 0
+
+  tmp="$(mktemp)"
+  awk '
+    /^[[:space:]]*export[[:space:]]+CODEX_HOME=/ {
+      value = $0
+      sub("^[[:space:]]*export[[:space:]]+CODEX_HOME=", "", value)
+      sub("^[[:space:]]*", "", value)
+      if ((value ~ /^\047\/Users\/Shared\/Codex-[A-Za-z0-9._-]+\/\.codex\047$/) ||
+          (value ~ /^\"\/Users\/Shared\/Codex-[A-Za-z0-9._-]+\/\.codex\"$/) ||
+          (value ~ /^\/Users\/Shared\/Codex-[A-Za-z0-9._-]+\/\.codex$/)) {
+        next
+      }
+    }
+    { print }
+  ' "$file" > "$tmp"
+  mv "$tmp" "$file"
+}
+
+remove_profile_block() {
+  local file="$1"
+  local start="$2"
+  local end="$3"
+  local tmp
+  [[ -f "$file" ]] || return 0
+  grep -qF "$start" "$file" 2>/dev/null || return 0
+
+  tmp="$(mktemp)"
+  awk -v start="$start" -v end="$end" '
+    index($0, start) { inblock=1; next }
+    index($0, end) { inblock=0; next }
+    !inblock { print }
+  ' "$file" > "$tmp"
+  mv "$tmp" "$file"
+}
+
+ensure_node_path_profiles() {
+  local block_start="# >>> codex node@24 paths >>>"
+  local block_end="# <<< codex node@24 paths <<<"
+  local rc_file
+  local path_entry
+
+  for rc_file in "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.bash_profile" "$HOME/.bashrc"; do
+    [[ -f "$rc_file" ]] || touch "$rc_file"
+    remove_profile_block "$rc_file" "$block_start" "$block_end"
+    {
+      printf '\n%s\n' "$block_start"
+      # Add node first, then Codex, so Codex is the final first PATH entry.
+      for path_entry in "$NODE24_BIN" "$NPM_PREFIX/bin"; do
+        local quoted_path
+        quoted_path="$(shell_single_quote "$path_entry")"
+        printf 'case ":$PATH:" in *:%s:*) ;; *) PATH=%s:"$PATH" ;; esac\n' "$quoted_path" "$quoted_path"
+      done
+      printf 'export PATH\n'
+      printf '%s\n' "$block_end"
+    } >> "$rc_file"
+  done
+  log_ok "Persisted Codex and node@24 PATH in zsh/bash profile files."
+}
+
+verify_managed_codex_path() {
+  local expected="$NPM_PREFIX/bin/codex"
+  local resolved
+  [[ -x "$expected" ]] || {
+    echo "[ERROR] codex is missing from expected PATH location: $expected" >&2
+    exit 1
+  }
+  resolved="$(PATH="$NPM_PREFIX/bin:$NODE24_BIN:$PATH" command -v codex 2>/dev/null || true)"
+  if [[ "$resolved" != "$expected" ]]; then
+    echo "[ERROR] Managed PATH does not resolve codex to $expected (got: ${resolved:-not found})." >&2
+    exit 1
+  fi
+  log_ok "Managed PATH resolves Codex CLI: $resolved"
+}
+
+print_preflight_summary() {
+  local command_path
+  log_info "Preflight environment summary:"
+  log_info "  Platform: $(uname -s) $(uname -m)"
+  log_info "  User: $(id -un) (uid=$(id -u))"
+  log_info "  HOME: ${HOME:-not set}"
+  log_info "  TMPDIR: ${TMPDIR:-not set}"
+  log_info "  ASCII-safe mode: $USE_ASCII_SAFE_PATHS"
+  log_info "  ASCII Codex root: ${CODEX_UNIX_ROOT:-not used}"
+  log_info "  Planned Node source: Homebrew node@24"
+  if [[ "$USE_ASCII_SAFE_PATHS" -eq 1 ]]; then
+    log_info "  Planned Codex npm prefix: $NPM_PREFIX"
+  else
+    log_info "  Planned Codex npm prefix: Homebrew node@24 prefix (resolved during install)"
+  fi
+  for command_path in node npm codex brew; do
+    log_info "  $command_path: $(command -v "$command_path" 2>/dev/null || printf 'not found')"
+  done
 }
 
 ensure_codex_home_profile_env() {
@@ -1012,10 +861,10 @@ ensure_codex_home_profile_env() {
   fi
 
   export CODEX_HOME="$CODEX_HOME_DIR"
-  while IFS= read -r rc_file; do
+  for rc_file in "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.bash_profile" "$HOME/.bashrc"; do
     upsert_env_in_file "$rc_file" "CODEX_HOME" "$CODEX_HOME_DIR"
-  done < <(profile_files_for_persist)
-  log_ok "Persisted CODEX_HOME in $(profile_files_label): $CODEX_HOME_DIR"
+  done
+  log_ok "Persisted CODEX_HOME in zsh/bash profile files: $CODEX_HOME_DIR"
 }
 
 probe_crs_responses_route() {
@@ -1093,77 +942,73 @@ resolve_crs_base_url() {
 
 configure_crs() {
   local clean_existing="${1:-0}"
-  local codex_dir config_path auth_path base_url_input base_url crs_key
+  local codex_dir config_path auth_path base_url_input base_url openai_key escaped_openai_key
   codex_dir="$CODEX_HOME_DIR"
   config_path="$codex_dir/config.toml"
   auth_path="$codex_dir/auth.json"
 
   log_info "Starting CRS configuration..."
-  base_url_input="$(read_required 'Enter CRS base_url (must expose /responses, example: http://x.x.x.x:10086/openai): ')"
-  crs_key="$(read_secret_required 'Enter CRS_OAI_KEY (hidden input): ')"
+  base_url_input="$(read_required 'Enter CRS 2.0 base_url (must expose /responses, example: https://your-crs-host:8443): ')"
+  openai_key="$(read_secret_required 'Enter OPENAI_API_KEY / CRS 2.0 token (hidden input): ')"
   base_url="$(resolve_crs_base_url "$base_url_input")"
-  local base_url_toml
-  base_url_toml="$(toml_escape "$base_url")"
+  escaped_openai_key="$(escape_json_string "$openai_key")"
 
   mkdir -p "$codex_dir"
   if [[ "$clean_existing" -eq 1 ]]; then
-    log_info "Detected existing node/npm/codex; creating temporary CRS backups before regenerating..."
+    log_info "Detected existing node/npm/codex; backing up old CRS configuration before regenerating..."
   fi
-  local backup_paths=()
-  local backup_path
-  backup_path="$(backup_if_exists "$config_path")"
-  [[ -n "$backup_path" ]] && backup_paths+=("$backup_path")
-  backup_path="$(backup_if_exists "$auth_path")"
-  [[ -n "$backup_path" ]] && backup_paths+=("$backup_path")
+  backup_if_exists "$config_path"
+  backup_if_exists "$auth_path"
 
   cat > "$config_path" <<CFG
-model_provider = "crs"
-model = "gpt-5.4"
+model_provider = "OpenAI"
+model = "gpt-5.5"
 review_model = "gpt-5.4"
 model_reasoning_effort = "xhigh"
-disable_response_storage = true
-network_access = "enabled"
-preferred_auth_method = "apikey"
 
 sandbox_mode = "danger-full-access"
 approval_policy = "never"
-# Normal mode:
+# Restricted mode: replace the two settings above.
 # sandbox_mode = "workspace-write"
 # approval_policy = "on-request"
 
-[model_providers.crs]
-name = "crs"
-base_url = "$base_url_toml"
-wire_api = "responses"
-requires_openai_auth = false
-env_key = "CRS_OAI_KEY"
-
-[features]
-# 实际已去除
-tui_app_server = false
-# 关闭MCP和 工具 / 列表 / 发现/建议
-apps = false
-
-[notice.model_migrations]
-"gpt-5.1-codex-max" = "gpt-5.4"
-"gpt-5.2" = "gpt-5.4"
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "$base_url"
+requires_openai_auth = true
 CFG
 
-  cat > "$auth_path" <<'AUTH'
-{
-  "OPENAI_API_KEY": null
-}
-AUTH
+  printf '{\n  "OPENAI_API_KEY": "%s"\n}\n' "$escaped_openai_key" > "$auth_path"
 
-  export CRS_OAI_KEY="$crs_key"
-  while IFS= read -r rc_file; do
-    upsert_env_in_file "$rc_file" "CRS_OAI_KEY" "$crs_key"
-  done < <(profile_files_for_persist)
+  unset CRS_OAI_KEY || true
+  for rc_file in "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.bash_profile" "$HOME/.bashrc"; do
+    remove_env_from_file "$rc_file" "CRS_OAI_KEY"
+  done
 
   log_ok "Wrote: $config_path"
   log_ok "Wrote: $auth_path"
-  log_ok "Persisted CRS_OAI_KEY in $(profile_files_label)"
-  remove_crs_backups_after_success "${backup_paths[@]}"
+  log_ok "Auth file updated for CRS 2.0 / OpenAI-compatible mode"
+}
+
+cleanup_legacy_path_block() {
+  # Remove stale # >>> codex user paths >>> blocks
+  # written by previous versions of this installer (pre-Homebrew era).
+  local block_start="# >>> codex user paths >>>"
+  local block_end="# <<< codex user paths <<<"
+
+  for rc_file in "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.bash_profile" "$HOME/.bashrc"; do
+    if [[ -f "$rc_file" ]] && grep -qF "$block_start" "$rc_file" 2>/dev/null; then
+      log_info "Removing legacy path block from: $rc_file"
+      local tmp
+      tmp="$(mktemp)"
+      awk -v start="$block_start" -v end="$block_end" '
+        index($0, start) { inblock=1; next }
+        index($0, end)   { inblock=0; next }
+        !inblock { print }
+      ' "$rc_file" > "$tmp"
+      mv "$tmp" "$rc_file"
+    fi
+  done
 }
 
 configure_no_proxy() {
@@ -1182,22 +1027,22 @@ configure_no_proxy() {
 }
 
 main() {
+  require_non_root
   require_macos
-  log_info "Starting one-click install for macOS Codex CLI package..."
   print_preflight_summary
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log_ok "Dry run complete. No files, environment variables, packages, or PATH entries were changed."
+    log_ok "Dry run complete. No packages, files, environment variables, or PATH entries were changed."
     return 0
   fi
-  require_non_root
   initialize_ascii_safe_environment
-  sanitize_legacy_npm_config
+  cleanup_obsolete_profile_env
 
   local clean_existing_config=0
   if test_preexisting_node_npm_codex; then
     clean_existing_config=1
   fi
 
+  log_info "Starting one-click install for macOS Codex CLI package..."
   ensure_node_npm
   if [[ "$REMOVE_SYSTEM_CODEX" -eq 1 ]]; then
     log_info "--remove-system-codex requested; checking system-level Codex CLI."
@@ -1205,11 +1050,13 @@ main() {
   else
     warn_system_codex
   fi
-  cleanup_obsolete_profile_env
-  cleanup_obsolete_path_blocks
-  ensure_npm_user_prefix
   ensure_codex_home_profile_env
   ensure_codex
+  ensure_node_path_profiles
+  verify_managed_codex_path
+
+  # Clean up legacy path blocks and env vars from pre-Homebrew installer versions.
+  cleanup_legacy_path_block
 
   if [[ "$SKIP_CRS_CONFIG" -eq 0 ]]; then
     configure_crs "$clean_existing_config"
@@ -1221,8 +1068,7 @@ main() {
 
   printf '\n'
   log_ok "Done."
-  remove_npm_config_backups_after_success
-  log_info "If environment variables are not visible, open a new terminal or run: $(profile_source_hint)"
+  log_info "If environment variables are not visible, open a new terminal or source the updated zsh/bash profile file."
 }
 
 main "$@"

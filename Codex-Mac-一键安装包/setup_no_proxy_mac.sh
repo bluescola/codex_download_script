@@ -15,7 +15,7 @@ log() {
 
 required=("localhost" "127.0.0.1")
 
-# Legacy fixed IPs from older installer versions — strip these on every run.
+# Legacy fixed IPs from older installer versions - strip these on every run.
 legacy_fixed=("3.27.43.117" "3.27.43.117:10086")
 
 append_crs_base_url_items() {
@@ -99,7 +99,6 @@ for current in "${NO_PROXY:-}" "${no_proxy:-}"; do
   for p in "${parts[@]}"; do
     p="$(trim "$p")"
     [[ -z "$p" ]] && continue
-    # Strip legacy fixed IPs
     if contains "$p" "${legacy_fixed[@]}"; then
       log "Removing legacy fixed IP: $p"
       continue
@@ -220,6 +219,7 @@ if command -v launchctl >/dev/null 2>&1; then
   uid="$(id -u)"
   domain="gui/$uid"
   log "Loading LaunchAgent (best-effort)..."
+  # Newer macOS: bootstrap/kickstart. Fallback to load -w.
   launchctl bootout "$domain" "$plist" >/dev/null 2>&1 || true
   launchctl bootstrap "$domain" "$plist" >/dev/null 2>&1 || true
   launchctl enable "$domain/$agent_label" >/dev/null 2>&1 || true
@@ -228,6 +228,7 @@ if command -v launchctl >/dev/null 2>&1; then
   if launchctl print "$domain/$agent_label" >/dev/null 2>&1; then
     log "LaunchAgent loaded: $domain/$agent_label"
   else
+    # Deprecated but sometimes still works.
     launchctl load -w "$plist" >/dev/null 2>&1 || true
     log "LaunchAgent load attempted (if it didn't load, you can re-login to apply)."
   fi

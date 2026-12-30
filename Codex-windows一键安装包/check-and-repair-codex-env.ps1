@@ -1,5 +1,7 @@
 param(
+    # 额外输出 JSON 结果，便于脚本或自动化工具读取检查/修复结果。
     [switch]$AsJson,
+    # 发现 warning 时也返回失败码；用于 CI 或严格检查场景。
     [switch]$FailOnWarning
 )
 
@@ -14,19 +16,44 @@ function Test-ContainsNonAscii([string]$Value) {
     return [regex]::IsMatch($Value, '[^\x00-\x7F]')
 }
 
-function Resolve-AsciiSafeRoot {
-    foreach ($candidate in @(
-        $env:CODEX_WINDOWS_ASCII_ROOT,
-        'C:\Codex'
-    )) {
-        if ([string]::IsNullOrWhiteSpace($candidate)) {
-            continue
-        }
+function ConvertTo-ApprovedAsciiSafeRoot([string]$Candidate) {
+    if ([string]::IsNullOrWhiteSpace($Candidate) -or (Test-ContainsNonAscii $Candidate)) {
+        return $null
+    }
 
-        $trimmed = $candidate.Trim().TrimEnd('\')
-        if (-not (Test-ContainsNonAscii $trimmed)) {
-            return $trimmed
+    try {
+        $normalized = [System.IO.Path]::GetFullPath($Candidate.Trim()).TrimEnd([char[]]@('\', '/'))
+    }
+    catch {
+        return $null
+    }
+
+    if ($normalized -notmatch '^[A-Za-z]:\\Codex(?:-[A-Za-z0-9._-]+)?$') {
+        return $null
+    }
+
+    if (Test-Path -LiteralPath $normalized) {
+        try {
+            $item = Get-Item -LiteralPath $normalized -Force -ErrorAction Stop
+            if ((-not $item.PSIsContainer) -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                return $null
+            }
         }
+        catch {
+            return $null
+        }
+    }
+
+    return $normalized
+}
+
+function Resolve-AsciiSafeRoot {
+    if (-not [string]::IsNullOrWhiteSpace($env:CODEX_WINDOWS_ASCII_ROOT)) {
+        $customRoot = ConvertTo-ApprovedAsciiSafeRoot $env:CODEX_WINDOWS_ASCII_ROOT
+        if ([string]::IsNullOrWhiteSpace($customRoot)) {
+            throw "CODEX_WINDOWS_ASCII_ROOT must be an ASCII-only local drive root named Codex or Codex-<name>: $env:CODEX_WINDOWS_ASCII_ROOT"
+        }
+        return $customRoot
     }
 
     return 'C:\Codex'
@@ -166,16 +193,82 @@ function Try-GetNpmPrefix {
     return $null
 }
 
+function Test-CodexBinDir([string]$Directory) {
+    if ([string]::IsNullOrWhiteSpace($Directory)) {
+        return $false
+    }
+
+    foreach ($leaf in @('codex.cmd', 'codex.ps1', 'codex')) {
+        if (Test-Path (Join-Path $Directory $leaf)) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
+function Get-CommandPathValue([object]$Command) {
+    if ($null -eq $Command) {
+        return $null
+    }
+
+    foreach ($propertyName in @('Path', 'Source')) {
+        $matches = @($Command.PSObject.Properties.Match($propertyName))
+        if ($matches.Count -eq 0) {
+            continue
+        }
+
+        $value = [string]$matches[0].Value
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            return $value
+        }
+    }
+
+    return $null
+}
+
+function Test-SystemInstallPath([string]$PathValue) {
+    $normalized = Normalize-Path $PathValue
+    if ([string]::IsNullOrWhiteSpace($normalized)) {
+        return $false
+    }
+
+    foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:SystemRoot)) {
+        $normalizedRoot = Normalize-Path $root
+        if ([string]::IsNullOrWhiteSpace($normalizedRoot)) {
+            continue
+        }
+
+        if ($normalized -eq $normalizedRoot -or $normalized.StartsWith("$normalizedRoot\")) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
 function Resolve-CodexBinDir {
     $candidates = New-Object System.Collections.Generic.List[string]
 
-    if (-not [string]::IsNullOrWhiteSpace($script:CodexAsciiNpmPrefix)) {
-        [void]$candidates.Add($script:CodexAsciiNpmPrefix)
+    # Prefer the command that PowerShell actually resolves from PATH. If npm/nvm
+    # prefix is stale, trusting npm first updates the wrong Codex installation.
+    foreach ($name in @('codex', 'codex.cmd', 'codex.ps1')) {
+        $commands = @(Get-Command $name -All -ErrorAction SilentlyContinue)
+        foreach ($cmd in $commands) {
+            $commandPath = Get-CommandPathValue $cmd
+            if ([string]::IsNullOrWhiteSpace($commandPath)) {
+                continue
+            }
+
+            $dir = Split-Path -Parent $commandPath
+            if (-not [string]::IsNullOrWhiteSpace($dir)) {
+                [void]$candidates.Add($dir)
+            }
+        }
     }
 
-    $npmPrefix = Try-GetNpmPrefix
-    if (-not [string]::IsNullOrWhiteSpace($npmPrefix)) {
-        [void]$candidates.Add($npmPrefix)
+    if (-not [string]::IsNullOrWhiteSpace($script:CodexAsciiNpmPrefix)) {
+        [void]$candidates.Add($script:CodexAsciiNpmPrefix)
     }
 
     if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
@@ -183,16 +276,9 @@ function Resolve-CodexBinDir {
         [void]$candidates.Add($appDataNpm)
     }
 
-    $codexCommands = @(Get-Command codex -All -ErrorAction SilentlyContinue)
-    foreach ($cmd in $codexCommands) {
-        if ([string]::IsNullOrWhiteSpace($cmd.Path)) {
-            continue
-        }
-
-        $dir = Split-Path -Parent $cmd.Path
-        if (-not [string]::IsNullOrWhiteSpace($dir)) {
-            [void]$candidates.Add($dir)
-        }
+    $npmPrefix = Try-GetNpmPrefix
+    if (-not [string]::IsNullOrWhiteSpace($npmPrefix)) {
+        [void]$candidates.Add($npmPrefix)
     }
 
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -207,9 +293,7 @@ function Resolve-CodexBinDir {
         }
         [void]$seen.Add($normalized)
 
-        $codexCmd = Join-Path $candidate 'codex.cmd'
-        $codexPs1 = Join-Path $candidate 'codex.ps1'
-        if ((Test-Path $codexCmd) -or (Test-Path $codexPs1)) {
+        if (Test-CodexBinDir $candidate) {
             return $candidate
         }
     }
@@ -511,6 +595,9 @@ if ($script:UseAsciiSafePaths) {
 Write-Host ''
 Write-Info 'Checking Codex PATH entry...'
 $codexBinDir = Resolve-CodexBinDir
+$npmPrefixBeforeRepair = Try-GetNpmPrefix
+$npmPrefixAfterRepair = $npmPrefixBeforeRepair
+$npmPrefixStatus = 'unknown'
 
 if ([string]::IsNullOrWhiteSpace($codexBinDir)) {
     $codexPathStatus = 'codex_not_installed'
@@ -559,6 +646,30 @@ else {
             $failures.Add($msg)
             Write-Fail $msg
         }
+    }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($codexBinDir)) {
+    if ([string]::IsNullOrWhiteSpace($npmPrefixBeforeRepair)) {
+        $npmPrefixStatus = 'missing'
+        $msg = 'npm prefix could not be resolved; Codex self-update may not target the active Codex installation.'
+        $warnings.Add($msg)
+        Write-WarnMsg $msg
+    }
+    elseif ((Normalize-Path $npmPrefixBeforeRepair) -ne (Normalize-Path $codexBinDir)) {
+        $npmPrefixStatus = 'mismatch'
+        $msg = "npm prefix points to '$npmPrefixBeforeRepair', but active Codex resolves from '$codexBinDir'. This can make updates modify the wrong Codex installation."
+        $warnings.Add($msg)
+        Write-WarnMsg $msg
+
+        $npmPrefixStatus = 'mismatch_not_modified'
+        $msg = 'The repair tool no longer writes npm prefix to user .npmrc. Rerun install-codex-cli.cmd for explicit --prefix installation.'
+        $warnings.Add($msg)
+        Write-WarnMsg $msg
+    }
+    else {
+        $npmPrefixStatus = 'matched'
+        Write-Ok "npm prefix matches active Codex path: $codexBinDir"
     }
 }
 
@@ -793,6 +904,9 @@ if ($AsJson) {
         timestamp = (Get-Date).ToString('s')
         codex_bin_dir = $codexBinDir
         codex_path_status = $codexPathStatus
+        npm_prefix_before_repair = $npmPrefixBeforeRepair
+        npm_prefix_after_repair = $npmPrefixAfterRepair
+        npm_prefix_status = $npmPrefixStatus
         failures = @($failures)
         warnings = @($warnings)
         exit_code = $exitCode

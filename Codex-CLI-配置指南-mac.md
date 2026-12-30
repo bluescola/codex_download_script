@@ -12,16 +12,11 @@
 
 > 如果你已经能在终端运行 `codex --version`，可直接跳到“前置准备”。
 
-### 步骤 0: 准备 Node.js（含 npm）
+### 步骤 0: 安装 Node.js（含 npm）
 
-请先检查当前终端是否已有可用的 Node.js/npm。可用时直接复用，不需要为了 Codex 强制切换到 Homebrew Node。
+请先安装 **Node.js LTS（建议 >= 18）**。
 
-```bash
-node -v
-npm -v
-```
-
-如果 `node` 或 `npm` 不存在，再用 Homebrew 安装 Node.js/npm：
+方式 1（推荐）：Homebrew
 
 ```bash
 brew --version
@@ -43,7 +38,9 @@ xcode-select --install
 brew --version
 ```
 
-也可以从 Node.js 官网下载 LTS 版本图形化安装包。安装完成后同样验证：
+方式 2：从 Node.js 官网下载并安装 LTS（图形化安装）
+
+安装完成后同样验证：
 
 ```bash
 node -v
@@ -52,31 +49,12 @@ npm -v
 
 ### 步骤 1: 安装 Codex CLI
 
-不要使用 `sudo npm i -g`。建议安装到当前用户 npm prefix，例如 `~/.local`；如果 HOME/TMPDIR 含中文或其他非 ASCII 字符，可改用 ASCII-safe prefix，例如 `/Users/Shared/Codex-$(id -u)/npm`。
-
 ```bash
-CODEX_NPM_PREFIX="$HOME/.local"
-mkdir -p "$CODEX_NPM_PREFIX"
-npm config set prefix "$CODEX_NPM_PREFIX"
-npm i -g --prefix "$CODEX_NPM_PREFIX" @openai/codex
-export PATH="$CODEX_NPM_PREFIX/bin:$PATH"
+npm i -g @openai/codex
 codex --version
 ```
 
-后续更新使用同一个 prefix，不需要 `sudo`：
-
-```bash
-CODEX_NPM_PREFIX="$HOME/.local"
-npm update -g @openai/codex
-```
-
-若提示 `codex: command not found`，请重开终端，或确认用户 npm bin（如 `~/.local/bin`）已加入 `PATH`。只需要持久化 PATH 和用户级 npm `prefix`，不要把 `NPM_CONFIG_PREFIX`、`NPM_CONFIG_CACHE` 写入 shell profile。
-
-一键安装包持久化 PATH、`CODEX_HOME`、`CRS_OAI_KEY` 和 NO_PROXY/no_proxy 时，默认只写登录 shell 对应 profile：登录 shell 是 zsh 时写 `~/.zprofile`、`~/.zshrc`，登录 shell 是 bash 时写 `~/.bash_profile`、`~/.bashrc`。不提供自定义写入范围开关，也不会为了兼容而同时写两套 shell profile。
-
-### NO_PROXY/no_proxy 说明
-
-一键安装包配置 NO_PROXY/no_proxy 时会保留用户已有条目，移除旧固定 IP `3.27.43.117`、`3.27.43.117:10086`，并追加 `localhost`、`127.0.0.1` 和 CRS host/host:port。
+> 若提示 `codex: command not found`，请重开终端，或确认 npm 全局 bin 已加入 `PATH`。
 
 ---
 
@@ -84,14 +62,14 @@ npm update -g @openai/codex
 
 在开始配置前，你需要从管理员处获取：
 
-- **CRS 服务器地址**: `http://服务器IP:端口`
-- **CRS API Key**: `cr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`
+- **CRS 2.0 base_url**: `https://your-crs-host:8443`
+- **OPENAI_API_KEY / CRS 2.0 token**: 管理员提供的 token
 
 示例：
 
 ```
-CRS 服务器: http://x.x.x.x:10086
-API Key: cr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+CRS 2.0 base_url: https://your-crs-host:8443
+OPENAI_API_KEY: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
 ---
@@ -121,48 +99,33 @@ nano ~/.codex/config.toml
 粘贴以下内容：
 
 ```toml
-model_provider = "crs"
-model = "gpt-5.4"
+model_provider = "OpenAI"
+model = "gpt-5.5"
 review_model = "gpt-5.4"
 model_reasoning_effort = "xhigh"
-disable_response_storage = true
-network_access = "enabled"
-preferred_auth_method = "apikey"
 
 sandbox_mode = "danger-full-access"
 approval_policy = "never"
-# 正常模式：
+# 受限模式：用下面两项替换上面两项
 # sandbox_mode = "workspace-write"
 # approval_policy = "on-request"
 
-[model_providers.crs]
-name = "crs"
-base_url = "http://x.x.x.x:10086/openai"  # 根据实际填写你服务器的 ip 地址或者域名
-wire_api = "responses"
-requires_openai_auth = false
-env_key = "CRS_OAI_KEY"
-
-[features]
-# 实际已去除
-tui_app_server = false
-# 关闭MCP和 工具 / 列表 / 发现/建议
-apps = false
-
-[notice.model_migrations]
-"gpt-5.1-codex-max" = "gpt-5.4"
-"gpt-5.2" = "gpt-5.4"
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "https://your-crs-host:8443"  # 根据实际填写你服务器的地址
+requires_openai_auth = true
 ```
 
 **⚠️ 重要修改**：将 `base_url` 中的地址替换为管理员提供的服务器地址。
 
-示例（假设服务器是 x.x.x.x:10086）：
+示例（CRS 2.0）：
 
 ```toml
-base_url = "http://x.x.x.x:10086/openai"
+base_url = "https://your-crs-host:8443"
 ```
 
 **模型说明**：
-- 默认使用 `gpt-5.4`（如管理员提供其他模型名，也可以直接替换 `model = "..."`）
+- 默认使用 `gpt-5.5`（如管理员提供其他模型名，也可以直接替换 `model = "..."`）
 
 **推理深度**：
 - `low`: 快速响应
@@ -176,7 +139,7 @@ base_url = "http://x.x.x.x:10086/openai"
 
 ### 步骤 3: 配置 auth.json
 
-在 `~/.codex/auth.json` 文件中配置 API 密钥为 `null`：
+在 `~/.codex/auth.json` 文件中直接写入 API 密钥：
 
 ```bash
 # 创建或编辑认证文件
@@ -187,75 +150,35 @@ nano ~/.codex/auth.json
 
 ```json
 {
-    "OPENAI_API_KEY": null
+    "OPENAI_API_KEY": "sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 }
 ```
 
-**说明**：设置为 `null` 表示不使用 OpenAI 官方 API，而是通过 CRS 服务器中转。
+**说明**：这里填写的是当前 CRS 2.0 / OpenAI-compatible 入口使用的 token。
 
 保存并退出。
 
 ---
 
-### 步骤 4: 设置环境变量
+### 步骤 4: 可选设置 CODEX_HOME
 
-#### 方法 1: 永久设置（推荐）
-
-macOS 默认 shell 通常为 zsh。手工配置时，zsh 用户推荐写入 `~/.zprofile` 或 `~/.zshrc`；bash 用户写入 `~/.bash_profile` 或 `~/.bashrc`。不要同时写入两套 shell profile，除非你明确同时使用 zsh 和 bash。
+如果安装脚本因为中文路径兼容问题启用了 ASCII 安全目录，你可能还需要保留 `CODEX_HOME`：
 
 ```bash
-# 编辑 zshrc
-nano ~/.zshrc
+export CODEX_HOME="/Users/Shared/Codex-$(id -u)/.codex"
 ```
-
-在文件**末尾**添加：
-
-```bash
-# CRS API Key for Codex CLI
-export CRS_OAI_KEY="后台创建的API密钥"
-```
-
-**⚠️ 重要**：将 `后台创建的API密钥` 替换为管理员提供的实际 API Key。
-
-示例：
-
-```bash
-export CRS_OAI_KEY="cr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-```
-
-保存并退出，然后加载环境变量：
-
-```bash
-# 立即应用配置
-source ~/.zshrc
-
-# 验证环境变量
-echo $CRS_OAI_KEY
-```
-
-> 如果你使用的是 bash，请优先写入 `~/.bash_profile`；也可以让 `~/.bash_profile` source `~/.bashrc`。一键安装包默认只按登录 shell 写入，不会同时写 zsh/bash。
-
-#### 方法 2: 临时设置
-
-如果只想临时使用，可以直接在终端执行：
-
-```bash
-export CRS_OAI_KEY="cr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-```
-
-**注意**：此方法仅在当前终端会话有效，关闭终端后失效。
 
 ---
 
 ## ✅ 验证配置
 
-### 测试 1: 检查环境变量
+### 测试 1: 检查认证文件
 
 ```bash
-echo $CRS_OAI_KEY
+cat ~/.codex/auth.json
 ```
 
-应该输出完整的 API Key（以 `cr_` 开头）。
+应该能看到 `OPENAI_API_KEY` 已写入管理员提供的 CRS 2.0 token。
 
 ### 测试 2: 检查配置文件
 
@@ -294,10 +217,8 @@ codex "写一个 Python 函数计算斐波那契数列"
 
 ```
 □ ~/.codex/config.toml 已创建并配置正确的 base_url
-□ ~/.codex/auth.json 已创建并设置 OPENAI_API_KEY 为 null
-□ 环境变量 CRS_OAI_KEY 已添加到登录 shell 对应 profile（zsh: ~/.zprofile 或 ~/.zshrc；bash: ~/.bash_profile 或 ~/.bashrc）
-□ 执行 source 登录 shell 对应 profile 加载环境变量
-□ echo $CRS_OAI_KEY 显示正确的 API Key
+□ ~/.codex/auth.json 已创建并写入 OPENAI_API_KEY
+□ 如使用 ASCII 安全目录，CODEX_HOME 已指向对应 .codex 目录
 □ codex "Hello" 测试成功
 ```
 
@@ -330,10 +251,32 @@ codex "解释这段代码的功能: [粘贴代码]"
 model_reasoning_effort = "medium"
 
 # 如果管理员提供了其他模型名，也可以直接切换 model，例如：
-# model = "gpt-5.4"
+# model = "gpt-5.5"
 ```
 
-修改后立即生效，无需重启。
+普通 CLI 新进程可能会重新读取配置；为了确保已经运行的 app-server 使用 `auth.json` 中的当前 `OPENAI_API_KEY`，应显式停止并启动当前 macOS 环境的 app-server daemon。
+
+### 手动重启 app-server
+
+```bash
+bash ./Codex-Mac-一键安装包/restart-codex-app-server-mac.sh
+```
+
+跳过确认：
+
+```bash
+bash ./Codex-Mac-一键安装包/restart-codex-app-server-mac.sh --force
+```
+
+脚本会执行 `codex app-server daemon stop`、`codex app-server daemon start` 和 `codex app-server daemon version`。本安装包的 Key 保存在 `auth.json` 的 `OPENAI_API_KEY` 字段中，无需设置 `CRS_OAI_KEY`。仅当自定义配置使用 `env_key` 时，才需要在运行脚本的环境中设置对应变量。
+
+验证：
+
+```bash
+codex app-server daemon version
+```
+
+更新 `auth.json` 或重新登录、修改 `provider`/`base_url`/`env_key`，或 CLI 正常但 app-server 子模块返回 401 时，应重启 daemon。重启可能中断正在运行的 app-server 任务，请先确认没有重要任务执行。
 
 ---
 
@@ -349,10 +292,10 @@ model_reasoning_effort = "medium"
    ```bash
    cat ~/.codex/config.toml | grep base_url
    ```
-2. 测试服务器连通性：
+2. 测试 CRS 2.0 Responses 入口连通性：
    ```bash
-   curl http://服务器IP:端口/health
-   # 应返回: {"status":"healthy",...}
+   base_url="https://your-crs-host:8443"
+   curl -i -X POST "$base_url/responses" -H "Content-Type: application/json" -d '{}'
    ```
 3. 联系管理员确认服务器状态
 
@@ -364,30 +307,30 @@ model_reasoning_effort = "medium"
 
 **排查步骤**：
 
-1. 检查环境变量是否设置：
+1. 检查 `auth.json` 是否写入 token：
    ```bash
-   echo $CRS_OAI_KEY
+   cat ~/.codex/auth.json
    ```
-2. 如果显示为空，重新加载配置：
+2. 确认 `config.toml` 使用 OpenAI-compatible 配置：
    ```bash
-   source ~/.zshrc
-   echo $CRS_OAI_KEY
+   grep -E 'model_provider|requires_openai_auth|base_url' ~/.codex/config.toml
    ```
 3. 如果仍然失败，联系管理员获取新的 API Key
 
 ---
 
-### Q3: 每次打开新终端都需要重新设置环境变量
+### Q3: 每次打开新终端都找不到配置
 
-**原因**：环境变量未正确添加到登录 shell 对应 profile。
+**原因**：使用了非默认配置目录，但 `CODEX_HOME` 未正确持久化
 
 **解决方法**：
 
-1. 确认 rc 文件中有以下内容：
+1. 确认当前配置目录：
    ```bash
-   grep -n "CRS_OAI_KEY" ~/.zprofile ~/.zshrc ~/.bash_profile ~/.bashrc 2>/dev/null || true
+   echo "${CODEX_HOME:-$HOME/.codex}"
+   ls -la "${CODEX_HOME:-$HOME/.codex}"
    ```
-2. 如果没有，重新添加到登录 shell 对应 profile 并 `source` 对应文件。
+2. 如果一键安装脚本启用了 ASCII 安全目录，持久化 `CODEX_HOME` 到 `~/.zshrc` 或 `~/.bash_profile`。
 
 ---
 
@@ -414,11 +357,8 @@ echo "问题" | codex
 ```
 ~/.codex/
 ├── config.toml       # 主配置（服务器地址、模型）
-├── auth.json         # 认证配置（设为 null）
+├── auth.json         # 认证配置（OPENAI_API_KEY）
 └── ...               # 其他自动生成的文件
-
-~/.zprofile / ~/.zshrc           # zsh 环境变量（CRS_OAI_KEY）
-~/.bash_profile / ~/.bashrc      # bash 环境变量（仅登录 shell 为 bash 时）
 ```
 
 ---
@@ -442,18 +382,16 @@ echo "问题" | codex
 完整配置需要修改三个位置：
 
 ### 1. `~/.codex/config.toml`
-- 设置 `base_url` 为 CRS 服务器地址
-- 配置 `model` / `review_model` 和 `model_reasoning_effort`
-- 指定 `env_key = "CRS_OAI_KEY"`
+- 设置 `base_url` 为 CRS 2.0 OpenAI-compatible 入口地址
+- 配置 `model` 和 `model_reasoning_effort`
+- 使用 `model_provider = "OpenAI"` 和 `requires_openai_auth = true`
 
 ### 2. `~/.codex/auth.json`
-- 设置 `"OPENAI_API_KEY": null`
+- 写入 `"OPENAI_API_KEY": "你的密钥"`
 
-### 3. 登录 shell 对应 profile
-- zsh：写入 `~/.zprofile` 或 `~/.zshrc`
-- bash：写入 `~/.bash_profile` 或 `~/.bashrc`
-- 添加 `export CRS_OAI_KEY="你的密钥"`
-- 执行 `source` 对应 profile 加载
+### 3. 可选 `CODEX_HOME`
+- 仅当配置目录不是默认 `~/.codex` 时设置
+- 执行 `source ~/.zshrc`（或 `source ~/.bashrc`）加载
 
 ---
 
