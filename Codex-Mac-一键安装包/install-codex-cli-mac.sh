@@ -478,7 +478,8 @@ add_unique_system_prefix() {
   is_system_prefix_candidate "$prefix" || return 0
 
   local existing
-  for existing in "${SYSTEM_CODEX_PREFIXES[@]}"; do
+  # Bash 3.2 在 set -u 下直接展开空数组会提前退出。
+  for existing in "${SYSTEM_CODEX_PREFIXES[@]:-}"; do
     if [[ "$existing" == "$prefix" ]]; then
       return 0
     fi
