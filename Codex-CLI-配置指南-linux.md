@@ -213,24 +213,23 @@ hash -r
 
 ## ✅ 验证配置
 
-### 测试 1: 检查认证文件
+### 测试 1: 检查本地认证与 app-server
+
+在仓库根目录运行以下命令。默认安装会覆盖配置和认证，安装前请保存任务并完全退出共用这份配置的客户端。安装后请新开终端检查，独立 daemon 可能仍在运行。
 
 ```bash
-cat ~/.codex/auth.json
+bash ./Codex-Linux-一键安装包/check-codex-env-linux.sh
 ```
 
-应该能看到 `OPENAI_API_KEY` 已写入管理员提供的 CRS 2.0 token。
+检查输出中的 `CODEX_HOME`、服务地址、模型、认证状态和 daemon 版本。脚本仅做本地检查，不验证服务端是否接受 Key。不要打印或分享 `auth.json`。详见[认证与 401 排查](docs/script-system-overview.md#认证与-401-排查)。
 
 ### 测试 2: 检查配置文件
 
 ```bash
-# 查看配置文件是否存在
-ls -la ~/.codex/
-
-# 应该看到:
-# config.toml
-# auth.json
+ls -la "${CODEX_HOME:-$HOME/.codex}"
 ```
+
+确认同一目录下存在 `config.toml` 和 `auth.json`。
 
 ### 测试 3: 测试连接
 
@@ -295,7 +294,7 @@ model_reasoning_effort = "medium"
 # model = "gpt-5.5"
 ```
 
-普通 CLI 新进程可能会重新读取配置；为了确保已经运行的 app-server 使用 `auth.json` 中的当前 `OPENAI_API_KEY`，应显式停止并启动当前 Linux 环境的 app-server daemon。
+切换模型后新建会话验证。若更换了认证或服务地址，旧会话和后台进程可能仍在使用原配置。请先做本地检查，再按需重启。
 
 ### 手动重启 app-server
 
@@ -317,7 +316,7 @@ bash ./Codex-Linux-一键安装包/restart-codex-app-server-linux.sh --force
 codex app-server daemon version
 ```
 
-更新 `auth.json` 或重新登录、修改 `provider`/`base_url`/`env_key`，或 CLI 正常但 app-server 子模块返回 401 时，应重启 daemon。重启可能中断正在运行的 app-server 任务，请先确认没有重要任务执行。
+若正在运行的 daemon 可能仍使用旧认证或服务地址，先保存任务再重启。版本检查成功仅说明 daemon 可以响应。
 
 ---
 
@@ -344,23 +343,11 @@ curl -i -X POST "$base_url/responses" -H "Content-Type: application/json" -d '{}
 
 ---
 
-### Q2: 提示 "Client not allowed" 或 "Unauthorized"
+### Q2: 提示 "401 Unauthorized" 或 "INVALID_API_KEY"
 
-**原因**：API Key 无效、过期或未正确设置
-
-**排查步骤**：
-
-1. 检查 `auth.json` 是否写入 token：
-```bash
-cat ~/.codex/auth.json
-```
-
-2. 确认 `config.toml` 使用 OpenAI-compatible 配置：
-```bash
-grep -E 'model_provider|requires_openai_auth|base_url' ~/.codex/config.toml
-```
-
-3. 如果仍然失败，联系管理员获取新的 API Key
+1. 运行 `bash ./Codex-Linux-一键安装包/check-codex-env-linux.sh`，核对服务入口、配置目录和认证来源。401 表示请求未通过认证，单凭状态码无法判断 daemon 是否使用了旧 Key。
+2. 如果当前版本支持，在同一终端、同一目录分别用 `codex`、`codex --no-daemon` 新建会话，选择同一模型测试。只有普通会话失败时，保存任务并按上文重启 daemon 后重试。
+3. 两种方式都返回 401 时，优先向管理员核对服务地址、Key 归属和有效状态。无认证的连通性探测也可能返回 401，不能用于判断 Key 是否有效。
 
 ---
 
@@ -462,5 +449,5 @@ echo "问题" | codex
 ---
 
 **文档版本**: 2.0
-**更新时间**: 2026-04-18
+**更新时间**: 2026-12-30
 **维护者**: 请联系管理员

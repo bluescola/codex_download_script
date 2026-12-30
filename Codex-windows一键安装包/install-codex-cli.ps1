@@ -2298,6 +2298,11 @@ if (-not [string]::IsNullOrWhiteSpace($script:UninstallSystemCodexPrefixRequeste
     exit 0
 }
 
+if (-not $script:SkipCrsConfigRequested) {
+    Write-WarnMsg 'This install will replace config.toml and auth.json. Save your work and fully quit ChatGPT/Codex apps and CLI sessions using this configuration.'
+    Write-WarnMsg 'A separate app-server daemon may keep running with the old credentials.'
+}
+
 Initialize-AsciiSafeEnvironment
 $cleanExistingConfig = $false
 try {
@@ -2312,6 +2317,8 @@ Ensure-Codex
 
 if (-not $script:SkipCrsConfigRequested) {
     Configure-CrsFiles -CleanExistingConfig:$cleanExistingConfig
+    Write-Info 'After installation, run .\check-codex-env.cmd from this installer directory in a new PowerShell window.'
+    Write-Info 'If the daemon needs a restart, save active tasks and run .\restart-codex-app-server.cmd before reopening your clients.'
 }
 
 Write-Host ''

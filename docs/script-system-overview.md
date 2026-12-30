@@ -2,6 +2,8 @@
 
 本文给后续 Codex 维护者使用，说明三平台脚本系统的入口、安装链路、日志约定和排查入口。
 
+日常开发使用 `CRS2.0`，在该分支完成测试和验证后再合并、推送到 `master` 发布。
+
 ## 目录边界
 
 - Linux 安装包：`Codex-Linux-一键安装包/`
@@ -17,15 +19,18 @@
 
 | 平台 | 用户入口 | 实际主脚本 | 说明 |
 | --- | --- | --- | --- |
-| Linux | `install-codex-cli-linux.sh` | 同文件 | 安装 nvm LTS、Codex、CRS、NO_PROXY。`run-install.cmd` 只是在 Windows 中提示复制到 Linux/WSL 后运行。 |
+| Linux | `install-codex-cli-linux.sh` | 同文件 | 安装 nvm LTS、Codex、CRS、NO_PROXY。 |
+| Linux 本地诊断 | `check-codex-env-linux.sh` | `check-codex-env.cjs` | 检查当前 Linux 或 WSL 环境。 |
 | Linux app-server 重启 | `restart-codex-app-server-linux.sh` | 同文件 | 使用现有 `auth.json` 认证；停止并重新启动当前 Linux 环境的 daemon，随后检查版本。 |
 | macOS | `install-codex-cli-mac.sh` | 同文件 | 安装或复用 Homebrew `node@24`，安装 Codex、CRS、NO_PROXY。 |
+| macOS 本地诊断 | `check-codex-env-mac.sh` | `check-codex-env.cjs` | 在出现 401 的终端中运行。 |
 | macOS app-server 重启 | `restart-codex-app-server-mac.sh` | 同文件 | 使用现有 `auth.json` 认证；停止并重新启动当前 macOS 环境的 daemon，随后检查版本。 |
 | Windows | `install-codex-cli.cmd` | `install-codex-cli-and-setup-no-proxy.ps1` -> `install-codex-cli.ps1` + `setup_no_proxy_windows.ps1` | `.cmd` 负责用 `-ExecutionPolicy Bypass` 启动组合安装流程。 |
 | Linux 卸载 | `uninstall-codex-cli-and-node-npm-linux.sh` | 同文件 | 先卸载 Codex CLI，再按归属判断是否清理 Node.js/npm。 |
 | macOS 卸载 | `uninstall-codex-cli-and-node-npm-mac.sh` | 同文件 | 先卸载 Codex CLI，再按归属判断是否清理 Node.js/npm。 |
 | Windows 卸载 | `uninstall-codex-cli-and-node-npm.cmd` | `uninstall-codex-cli-and-node-npm.ps1` | `.cmd` 负责用 `-ExecutionPolicy Bypass` 启动卸载流程，并在结束时暂停显示退出码。 |
 | Windows 修复 | `check-and-repair-codex-env.cmd` | `check-and-repair-codex-env.ps1` | 安装后 PATH、执行策略、`codex.cmd`、PowerShell shim 等问题优先看这里。 |
+| Windows 本地诊断 | `check-codex-env.cmd` | `check-codex-env.ps1` → `check-codex-env.cjs` | 不执行修复。自动化使用 PowerShell 入口。 |
 | Windows app-server 重启 | `restart-codex-app-server.cmd` | `restart-codex-app-server.ps1` | 使用现有 `auth.json` 认证；停止并重新启动 daemon，随后检查 `codex app-server daemon version`；不启动后台 watchdog。 |
 | VC++ 运行库 | `install-vc-redist-x64.cmd` | `install-vc-redist-x64.ps1` | Windows Codex 原生二进制缺 DLL 时使用。 |
 | OpenCode Linux | `opencode-一键安装包/linux/install-opencode-linux.sh` | `opencode-一键安装包/shared/install-opencode.sh` | 检查系统并安装 Node.js LTS 与 `@opencode/cli`。 |
@@ -174,6 +179,21 @@ bash ./Codex-Mac-一键安装包/restart-codex-app-server-mac.sh --force
 - 系统级 Codex 默认只告警；删除必须由显式参数触发。
 - 包内 README 不属于维护文档任务范围。
 
+## 认证与 401 排查
+
+只安装 CLI 通常无需退出客户端。默认安装还会改写 `config.toml` 和 `auth.json`，建议先保存任务，完全退出共用配置的 ChatGPT、Codex 客户端和旧 CLI 会话。Windows 更换 Node 或重试安装时可能停止相关进程。安装完成后新开终端，先诊断再决定是否重启。独立 daemon 可能在客户端退出后继续运行。
+
+三个入口共用 [check-codex-env.cjs](../script-modules/diagnostics/check-codex-env.cjs)，需要 Node.js 18 或以上版本，无需安装 npm 依赖。单独复制安装包时请把该文件放到入口旁边。在出现异常的系统和用户环境运行，Windows 与 WSL 分开检查。
+
+1. 检查 PATH 中的可执行入口、当前进程的 `CODEX_HOME` 或默认用户目录，以及配置文件修改时间。只识别安装器使用的单行 TOML 字段，按 `model_provider` 匹配服务。项目、启动参数、profile 和凭据管理器可能覆盖用户配置。
+2. 核对目标服务、模型、认证字段、旧版 `CRS_OAI_KEY` 和代理。报告只显示常见 URL 路径和主机，不回显密码、查询参数、Key 或代理值。NO_PROXY 仅检查常见主机、域名后缀、端口和通配规则。分享报告前请遮盖本地路径和内部域名。
+3. 脚本只查询 CLI 版本、帮助和 `codex app-server daemon version`，不改配置、不启停服务、不向模型接口发请求。仅在 PID 记录与系统启动时间吻合时比对文件时间。文件更新晚于进程启动提示有使用旧配置的可能，无法证明进程实际使用了哪把 Key。版本查询失败也无法说明认证失败。
+4. 对于 `401 INVALID_API_KEY`，若帮助列出 `--no-daemon`，在同一目录、同一终端、同一模型下分别用 `codex` 与 `codex --no-daemon` 新建会话并发送相同测试消息。这一步会实际请求服务。仅普通会话失败时，保存任务后运行对应平台的重启脚本，再打开客户端复测。两者均失败时，优先向管理员核对服务地址、Key 归属和有效状态。可提供请求时间及 request ID，勿提供 Key。
+
+退出码 `0` 表示未发现明确的本地错误，仍可能有提醒，不能证明远端认证成功。`1` 表示 CLI 或本地配置检查发现错误，`2` 表示参数、平台、运行环境有误或诊断未完成。
+
+回归时在仓库根目录运行 `node --test tests/check-codex-env.test.cjs tests/check-codex-env-entrypoints.test.cjs`。Windows 覆盖 PowerShell 和 CMD，Unix 分别模拟 Linux 与 Darwin 入口。模拟测试不覆盖真实桌面应用和服务端认证。
+
 ## 排查先看哪里
 
 | 问题 | 优先查看 |
@@ -182,9 +202,9 @@ bash ./Codex-Mac-一键安装包/restart-codex-app-server-mac.sh --force
 | macOS 安装失败 | `Codex-Mac-一键安装包/install-codex-cli-mac.sh` 的 `ensure_node_npm`、`configure_node24_runtime`、`ensure_codex` |
 | Windows 安装失败 | `Codex-windows一键安装包/install-codex-cli.ps1` 的 `Initialize-CodexPathSettings`、`Ensure-Node`、`Ensure-Codex` |
 | Windows 安装后 `codex` 不可用 | `Codex-windows一键安装包/check-and-repair-codex-env.ps1` |
-| Windows app-server 认证或 daemon 状态异常 | `Codex-windows一键安装包/restart-codex-app-server.ps1`；随后检查 `codex login status`、`codex app-server daemon version`、`CODEX_HOME`、`config.toml`、`auth.json` |
-| Linux app-server 认证或 daemon 状态异常 | `Codex-Linux-一键安装包/restart-codex-app-server-linux.sh` |
-| macOS app-server 认证或 daemon 状态异常 | `Codex-Mac-一键安装包/restart-codex-app-server-mac.sh` |
+| Windows app-server 认证或 daemon 状态异常 | `Codex-windows一键安装包/check-codex-env.cmd` |
+| Linux app-server 认证或 daemon 状态异常 | `Codex-Linux-一键安装包/check-codex-env-linux.sh` |
+| macOS app-server 认证或 daemon 状态异常 | `Codex-Mac-一键安装包/check-codex-env-mac.sh` |
 | 独立 Node/npm 安装或卸载 | `Node和npm安装和卸载脚本/`，流程见 `docs/graphs/node-npm.drawio` |
 | Windows DLL 缺失 | `install-vc-redist-x64.*`，并查看 `Get-CodexRuntimeHint` |
 | CRS 不通 | 三平台主安装脚本中的 `Resolve-CrsBaseUrl` / `resolve_crs_base_url` |

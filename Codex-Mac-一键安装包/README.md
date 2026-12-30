@@ -30,6 +30,20 @@ bash install-codex-cli-mac.sh
 - `--skip-crs-config`：跳过 CRS 配置交互。
 - `--skip-no-proxy`：跳过 NO_PROXY/no_proxy 配置。
 
+## 认证与 401 排查
+
+默认安装会覆盖 `config.toml` 和 `auth.json`。请先保存任务，完全退出共用这份配置的 ChatGPT、Codex 客户端和 CLI 会话。关闭窗口后，独立 daemon 仍可能运行。
+
+安装完成后，在新终端进入本目录执行以下检查。
+
+```bash
+bash check-codex-env-mac.sh
+```
+
+需要 Node.js 18 或以上版本。若只复制安装包，请将 [check-codex-env.cjs](../script-modules/diagnostics/check-codex-env.cjs) 一并复制到本目录。脚本检查本地配置、认证字段、代理和 daemon，不显示 Key，不启停服务，也不请求模型接口。
+
+如遇 `401 INVALID_API_KEY`，按[诊断说明](../docs/script-system-overview.md#认证与-401-排查)对照普通会话和 `codex --no-daemon`。确认需要重启时，先保存任务，重启后再打开客户端。
+
 ## 手动重启 app-server
 
 更新认证或配置后，使用 macOS 原生脚本重新加载 app-server：
@@ -54,7 +68,7 @@ bash restart-codex-app-server-mac.sh --force
 codex app-server daemon version
 ```
 
-更新 `auth.json` 或重新登录、修改 `provider`/`base_url`/`env_key`，或 CLI 正常但 app-server 子模块返回 401 时，应重启 daemon。重启可能中断正在运行的 app-server 任务，请先确认没有重要任务执行。此脚本只管理当前 macOS 环境中的 Codex，不调用 Windows PowerShell 或 WSL。
+若正在运行的 daemon 可能仍使用旧认证或服务地址，先保存任务再重启。版本检查成功仅说明 daemon 可以响应。此脚本只管理当前 macOS 环境中的 Codex。
 
 ## 维护入口
 

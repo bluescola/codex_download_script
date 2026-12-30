@@ -168,50 +168,30 @@ notepad (Join-Path $codexHome 'auth.json')
 
 ### 步骤 4: 可选设置 CODEX_HOME
 
-如果安装脚本因为中文路径兼容问题启用了 ASCII 安全目录，你可能还需要保留 `CODEX_HOME`：
-
-```powershell
-[Environment]::SetEnvironmentVariable('CODEX_HOME', 'C:\Users\Public\Codex\.codex', 'User')
-```
+启用 ASCII 安全目录时，安装器会设置用户级 `CODEX_HOME`，默认路径为 `C:\Codex\.codex`。使用自定义根目录时以安装器输出为准。新开终端后核对 `$env:CODEX_HOME`，避免误用旧目录。
 
 ---
 
 ## ✅ 验证配置
 
-### 测试 1: 检查认证文件
+### 测试 1: 检查本地认证与 app-server
 
-PowerShell:
+在仓库根目录运行以下命令。默认安装会覆盖配置和认证，安装前请保存任务并完全退出共用这份配置的客户端。安装后请新开终端检查，独立 daemon 可能仍在运行。
 
 ```powershell
-$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
-Get-Content (Join-Path $codexHome 'auth.json')
+.\Codex-windows一键安装包\check-codex-env.cmd
 ```
 
-命令提示符（cmd）:
-
-```cmd
-type "%USERPROFILE%\.codex\auth.json"
-```
-
-应该能看到 `OPENAI_API_KEY` 已写入管理员提供的 CRS 2.0 token。
+检查输出中的 `CODEX_HOME`、服务地址、模型、认证状态和 daemon 版本。脚本仅做本地检查，不验证服务端是否接受 Key。不要打印或分享 `auth.json`。详见[认证与 401 排查](docs/script-system-overview.md#认证与-401-排查)。
 
 ### 测试 2: 检查配置文件
 
-PowerShell:
-
 ```powershell
-Get-ChildItem $env:USERPROFILE\.codex
+$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+Get-ChildItem -LiteralPath $codexHome
 ```
 
-命令提示符（cmd）:
-
-```cmd
-dir %USERPROFILE%\.codex
-```
-
-应该看到：
-- `config.toml`
-- `auth.json`
+确认同一目录下存在 `config.toml` 和 `auth.json`。
 
 ### 测试 3: 测试连接
 
@@ -273,7 +253,7 @@ model_reasoning_effort = "medium"
 # model = "gpt-5.5"
 ```
 
-普通 CLI 新进程可能会重新读取配置；为了确保已经运行的 app-server 使用 `auth.json` 中的当前 `OPENAI_API_KEY`，应显式停止并启动 app-server daemon。
+切换模型后新建会话验证。若更换了认证或服务地址，旧会话和后台进程可能仍在使用原配置。请先做本地检查，再按需重启。
 
 ### 手动重启 app-server
 
@@ -303,12 +283,7 @@ restart-codex-app-server.cmd
 codex app-server daemon version
 ```
 
-以下情况需要重启：
-
-- 更新 `auth.json` 或重新登录后，需要重启 app-server 才能确保它使用新认证。
-- 修改 `provider`、`base_url`、`env_key` 等配置后，需要重启 app-server 才能确保新进程重新加载配置。
-- CLI 能请求成功但 app-server 子模块返回 401 时，先重启 daemon。
-- 重启会影响正在运行的 app-server 任务，应先确认没有重要任务执行。
+若正在运行的 daemon 可能仍使用旧认证或服务地址，先保存任务再重启。版本检查成功仅说明 daemon 可以响应。
 
 Windows 工具只管理 Windows Codex；WSL daemon 必须在 WSL 内单独执行：
 
@@ -338,20 +313,11 @@ wsl.exe -- sh -lc 'codex app-server daemon version'
 
 ---
 
-### Q2: 提示 "Client not allowed" 或 "Unauthorized"
+### Q2: 提示 "401 Unauthorized" 或 "INVALID_API_KEY"
 
-**原因**：API Key 无效、过期或未正确设置
-
-**排查步骤**：
-
-1. 检查 `auth.json` 是否写入 token：
-   ```powershell
-   $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
-   Get-Content (Join-Path $codexHome 'auth.json')
-   ```
-2. 确认 `config.toml` 使用 OpenAI-compatible 配置。
-3. 确认 `auth.json` 中的 Sub2API 客户端 `OPENAI_API_KEY` 正确，执行 `restart-codex-app-server.ps1` 让 daemon 完整停止并重新启动后再试。
-4. 仍失败请联系管理员更换 Key。
+1. 运行 `.\Codex-windows一键安装包\check-codex-env.cmd`，核对服务入口、配置目录和认证来源。401 表示请求未通过认证，单凭状态码无法判断 daemon 是否使用了旧 Key。
+2. 如果当前版本支持，在同一终端、同一目录分别用 `codex`、`codex --no-daemon` 新建会话，选择同一模型测试。只有普通会话失败时，保存任务并按上文重启 daemon 后重试。
+3. 两种方式都返回 401 时，优先向管理员核对服务地址、Key 归属和有效状态。无认证的连通性探测也可能返回 401，不能用于判断 Key 是否有效。
 
 ---
 
@@ -456,5 +422,5 @@ echo "问题" | codex
 ---
 
 **文档版本**: 2.0
-**更新时间**: 2026-04-18
+**更新时间**: 2026-12-30
 **维护者**: 请联系管理员
