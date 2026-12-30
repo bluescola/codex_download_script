@@ -1302,6 +1302,10 @@ main() {
     return 0
   fi
   require_non_root
+  if [[ "$SKIP_CRS_CONFIG" -eq 0 ]]; then
+    log_warn "This install will replace config.toml and auth.json. Save your work and fully quit ChatGPT/Codex apps and CLI sessions using this configuration."
+    log_warn "A separate app-server daemon may keep running with the old credentials."
+  fi
   initialize_ascii_safe_environment
   sanitize_npm_config_for_nvm
 
@@ -1330,6 +1334,8 @@ main() {
 
   if [[ "$SKIP_CRS_CONFIG" -eq 0 ]]; then
     configure_crs "$clean_existing_config"
+    log_info "After installation, run bash check-codex-env-linux.sh from this installer directory in a new terminal."
+    log_info "If the daemon needs a restart, save active tasks and run bash restart-codex-app-server-linux.sh before reopening your clients."
   fi
 
   if [[ "$SKIP_NO_PROXY" -eq 0 ]]; then

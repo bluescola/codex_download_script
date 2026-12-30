@@ -478,7 +478,8 @@ add_unique_system_prefix() {
   is_system_prefix_candidate "$prefix" || return 0
 
   local existing
-  for existing in "${SYSTEM_CODEX_PREFIXES[@]}"; do
+  # Bash 3.2 在 set -u 下直接展开空数组会提前退出。
+  for existing in "${SYSTEM_CODEX_PREFIXES[@]:-}"; do
     if [[ "$existing" == "$prefix" ]]; then
       return 0
     fi
@@ -1034,6 +1035,10 @@ main() {
     log_ok "Dry run complete. No packages, files, environment variables, or PATH entries were changed."
     return 0
   fi
+  if [[ "$SKIP_CRS_CONFIG" -eq 0 ]]; then
+    log_warn "This install will replace config.toml and auth.json. Save your work and fully quit ChatGPT/Codex apps and CLI sessions using this configuration."
+    log_warn "A separate app-server daemon may keep running with the old credentials."
+  fi
   initialize_ascii_safe_environment
   cleanup_obsolete_profile_env
 
@@ -1060,6 +1065,8 @@ main() {
 
   if [[ "$SKIP_CRS_CONFIG" -eq 0 ]]; then
     configure_crs "$clean_existing_config"
+    log_info "After installation, run bash check-codex-env-mac.sh from this installer directory in a new terminal."
+    log_info "If the daemon needs a restart, save active tasks and run bash restart-codex-app-server-mac.sh before reopening your clients."
   fi
 
   if [[ "$SKIP_NO_PROXY" -eq 0 ]]; then

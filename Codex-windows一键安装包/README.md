@@ -32,6 +32,22 @@
 - `-RemoveSystemCodex`：显式移除检测到的系统级 Codex。
 - `-SkipCrsConfig`：跳过 CRS 配置交互。
 
+## 认证与 401 排查
+
+默认安装会覆盖 `config.toml` 和 `auth.json`。请先保存任务，完全退出共用这份配置的 ChatGPT、Codex 客户端和 CLI 会话。关闭窗口后，独立 daemon 仍可能运行。Windows 替换 Node 或安装失败重试时可能停止相关进程，跳过认证时也请先保存任务。
+
+安装完成后，在新终端进入本目录执行以下检查。
+
+```powershell
+.\check-codex-env.cmd
+```
+
+自动化检查可用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\check-codex-env.ps1`，该入口不会暂停。
+
+需要 Node.js 18 或以上版本。若只复制安装包，请将 [check-codex-env.cjs](../script-modules/diagnostics/check-codex-env.cjs) 一并复制到本目录。脚本检查本地配置、认证字段、代理和 daemon，不显示 Key，不启停服务，也不请求模型接口。
+
+如遇 `401 INVALID_API_KEY`，按[诊断说明](../docs/script-system-overview.md#认证与-401-排查)对照普通会话和 `codex --no-daemon`。确认需要重启时，先保存任务，重启后再打开客户端。
+
 ## 手动重启 app-server
 
 更新认证或配置后，使用以下入口手动重新加载 app-server：
@@ -64,12 +80,8 @@ restart-codex-app-server.cmd
 codex app-server daemon version
 ```
 
-需要注意：
+若正在运行的 daemon 可能仍使用旧认证或服务地址，先保存任务再重启。版本检查成功仅说明 daemon 可以响应。
 
-- 更新 `auth.json` 或重新登录后，需要重启 app-server 才能确保它使用新认证。
-- 修改 `provider`、`base_url`、`env_key` 等配置后，需要重启 app-server 才能确保新进程重新加载配置。
-- CLI 能请求成功但 app-server 子模块返回 401 时，应先重启 daemon。
-- 重启会影响正在运行的 app-server 任务，请先确认没有重要任务执行。
 - 本工具只管理 Windows Codex。WSL daemon 必须在 WSL 内单独执行：
 
   ```powershell
